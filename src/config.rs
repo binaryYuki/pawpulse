@@ -1,7 +1,7 @@
 //! targets 解析校验、ConfigMap 热加载、心跳文件加载。T01 实现。
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -167,6 +167,29 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
         interval,
         timeout,
     })
+}
+
+/// 从文件内容里取出 targets 正文：既接受 ConfigMap 清单，也接受纯 targets.yaml。
+pub fn extract_targets_yaml(text: &str) -> Result<String, String> {
+    let value: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(text).map_err(|e| format!("不是合法的 YAML: {e}"))?;
+    match value.get("data").and_then(|d| d.get(TARGETS_KEY)) {
+        Some(inner) => inner
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("data.\"{TARGETS_KEY}\" 不是字符串")),
+        None => Ok(text.to_owned()),
+    }
+}
+
+/// 读取并解析本地 targets 文件（ConfigMap 清单或纯 targets.yaml，即 `discover` 的输出）。
+pub fn load_targets_file(path: &Path) -> Result<Vec<Target>, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let inner = extract_targets_yaml(&text).map_err(ConfigError::Parse)?;
+    parse_targets(&inner)
 }
 
 // ---------------------------------------------------------------------------
@@ -344,4 +367,58 @@ pub fn spawn_config_watch(
         }
     });
     rx
+}
+
+/// 本地 targets 文件的检查周期。
+pub const TARGETS_FILE_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 宿主机模式：从本地文件读 targets，按 mtime 每 10s 检查一次并热加载。
+///
+/// 语义与 [`spawn_config_watch`] 一致：初值为空列表，只有解析校验通过的配置才会发布，
+/// 文件缺失或无效时保留上一份有效配置并持续重试。必须在 tokio 运行时内调用。
+pub fn spawn_targets_file_watch(path: PathBuf) -> watch::Receiver<Arc<Vec<Target>>> {
+    let (tx, rx) = watch::channel(Arc::new(Vec::new()));
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+
+    // 首次加载同步完成，调用方拿到 rx 时已经是文件里的内容。
+    let mut seen = mtime(&path);
+    let mut healthy = apply_targets_file(&tx, &path);
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(TARGETS_FILE_RELOAD_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if tx.is_closed() {
+                break;
+            }
+            let now = mtime(&path);
+            // 上次失败时不看 mtime，继续重试到文件有效为止。
+            if healthy && now == seen {
+                continue;
+            }
+            seen = now;
+            healthy = apply_targets_file(&tx, &path);
+        }
+    });
+    rx
+}
+
+/// 读文件并应用到通道。返回是否读取并校验成功（错误已记日志）。
+fn apply_targets_file(tx: &watch::Sender<Arc<Vec<Target>>>, path: &Path) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "读取 targets 文件失败，保留上一份有效配置");
+            return false;
+        }
+    };
+    match extract_targets_yaml(&text) {
+        Ok(inner) => apply_targets_yaml(tx, &inner).is_ok(),
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "targets 文件格式错误，保留上一份有效配置");
+            false
+        }
+    }
 }

@@ -1,0 +1,372 @@
+//! `pawpulse check`：上线前体检。校验 targets 和心跳文件、两者是否对得上，以及集群连通性。
+//!
+//! 守护进程遇到配置问题只记日志、不退出（避免一次手误让监控整体下线），代价是问题不显眼。
+//! 这个命令把这些问题一次列出来，有失败项时以非零状态退出，适合改完配置后或在 CI 里跑。
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::bail;
+use clap::Args;
+use k8s_openapi::api::core::v1::{Pod, Service};
+use kube::Api;
+use kube::api::ListParams;
+
+use crate::cli::style;
+use crate::config::{load_heartbeats, load_targets_file, parse_targets};
+use crate::host::{self, HostEnv, Settings};
+use crate::model::{Heartbeats, ServiceRef, Target};
+
+const CLUSTER_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Args)]
+pub struct CheckArgs {
+    /// 守护进程的环境文件；其中的 CLUSTER、KUBECONFIG、TARGETS_FILE 等会被采用
+    #[arg(long, default_value = host::ENV_FILE)]
+    pub env_file: PathBuf,
+    /// targets 文件（缺省：环境文件里的 TARGETS_FILE，否则读集群里的 ConfigMap）
+    #[arg(long)]
+    pub targets_file: Option<PathBuf>,
+    /// 心跳文件（缺省：环境文件里的 HEARTBEATS_FILE）
+    #[arg(long)]
+    pub heartbeats_file: Option<PathBuf>,
+    #[arg(long)]
+    pub kubeconfig: Option<PathBuf>,
+    /// 只校验本地文件，不连集群
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    Info,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub level: Level,
+    pub text: String,
+}
+
+impl Item {
+    pub fn new(level: Level, text: impl Into<String>) -> Self {
+        Self {
+            level,
+            text: text.into(),
+        }
+    }
+}
+
+/// 纯函数：targets 与心跳文件各自是否有效，以及两者是否对得上。
+/// `Err` 里是已经可以直接展示的错误文本。
+pub fn check_config(
+    targets: &Result<Vec<Target>, String>,
+    heartbeats: &Result<Heartbeats, String>,
+) -> Vec<Item> {
+    let mut items = Vec::new();
+    match targets {
+        Ok(t) if t.is_empty() => items.push(Item::new(
+            Level::Warn,
+            "targets 为空：守护进程不会监控任何服务（用 `pawpulse discover` 生成）",
+        )),
+        Ok(t) => items.push(Item::new(
+            Level::Ok,
+            format!("targets 有效，共 {} 个", t.len()),
+        )),
+        Err(e) => items.push(Item::new(Level::Fail, format!("targets 无效：{e}"))),
+    }
+    match heartbeats {
+        Ok(hb) => items.push(Item::new(
+            Level::Ok,
+            format!("心跳文件有效，覆盖 {} 个服务", hb.urls.len()),
+        )),
+        Err(e) => items.push(Item::new(Level::Fail, format!("心跳文件无效：{e}"))),
+    }
+    let (Ok(targets), Ok(hb)) = (targets, heartbeats) else {
+        return items;
+    };
+
+    // 缺 URL 时运行时只记一条 warn、不上报：监控静默失效，所以这里算失败。
+    for t in targets {
+        for sink in &t.sinks {
+            if hb.url(&t.service, *sink).is_none() {
+                items.push(Item::new(
+                    Level::Fail,
+                    format!(
+                        "{} 缺少 {} 的心跳 URL，状态不会上报",
+                        t.service,
+                        sink.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+    let known: HashSet<&ServiceRef> = targets.iter().map(|t| &t.service).collect();
+    let mut orphans: Vec<&ServiceRef> = hb.urls.keys().filter(|s| !known.contains(s)).collect();
+    orphans.sort();
+    for s in orphans {
+        items.push(Item::new(
+            Level::Warn,
+            format!("心跳文件里的 {s} 不在 targets 中，不会被用到"),
+        ));
+    }
+    items.push(match hb.metrics() {
+        Some(m) => Item::new(Level::Ok, format!("指标推送已配置（{}）", m.host)),
+        None => Item::new(
+            Level::Info,
+            "未配置指标推送（metrics.betterstack），只上报心跳",
+        ),
+    });
+    items
+}
+
+/// 连集群核对：apiserver 可达、节点名对得上、target 的 Service 都存在。
+pub async fn check_cluster(
+    client: &kube::Client,
+    node_name: Option<&str>,
+    targets: &[Target],
+) -> Vec<Item> {
+    let mut items = Vec::new();
+    match client.apiserver_version().await {
+        Ok(v) => items.push(Item::new(
+            Level::Ok,
+            format!("apiserver 可达（{}）", v.git_version),
+        )),
+        Err(e) => {
+            items.push(Item::new(Level::Fail, format!("apiserver 不可达：{e}")));
+            return items;
+        }
+    }
+
+    // 节点名对不上时守护进程认为"本节点没有任何 Pod"，什么都不报也不出错，必须在这里拦住。
+    // 用 Pod 的 spec.nodeName 反查，而不是读 Node 对象：最小权限的 ServiceAccount 没有 nodes 权限。
+    if let Some(node) = node_name {
+        let params = ListParams::default()
+            .fields(&format!("spec.nodeName={node}"))
+            .limit(1);
+        match Api::<Pod>::all(client.clone()).list(&params).await {
+            Ok(list) if list.items.is_empty() => items.push(Item::new(
+                Level::Fail,
+                format!(
+                    "集群里没有调度到节点 `{node}` 的 Pod：NODE_NAME 很可能和 `kubectl get nodes` 里的名字不一致"
+                ),
+            )),
+            Ok(_) => items.push(Item::new(Level::Ok, format!("节点名 `{node}` 与集群一致"))),
+            Err(e) => items.push(Item::new(Level::Fail, format!("无法 list Pod：{e}"))),
+        }
+    }
+
+    match Api::<Service>::all(client.clone())
+        .list(&ListParams::default())
+        .await
+    {
+        Ok(list) => {
+            let existing: HashSet<ServiceRef> = list
+                .items
+                .iter()
+                .filter_map(|s| {
+                    Some(ServiceRef::new(
+                        s.metadata.namespace.clone()?,
+                        s.metadata.name.clone()?,
+                    ))
+                })
+                .collect();
+            let missing: Vec<&Target> = targets
+                .iter()
+                .filter(|t| !existing.contains(&t.service))
+                .collect();
+            for t in &missing {
+                items.push(Item::new(
+                    Level::Warn,
+                    format!("集群里找不到 Service {}", t.service),
+                ));
+            }
+            if missing.is_empty() && !targets.is_empty() {
+                items.push(Item::new(Level::Ok, "所有 target 的 Service 都存在"));
+            }
+        }
+        Err(e) => items.push(Item::new(Level::Fail, format!("无法 list Service：{e}"))),
+    }
+    items
+}
+
+/// 从 ConfigMap 读 targets（未使用本地文件时）。
+pub async fn load_targets_configmap(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Vec<Target>, String> {
+    use k8s_openapi::api::core::v1::ConfigMap;
+    // 带 metadata.name 的 list：最小权限的 Role 用 resourceNames 限定，只放行这种请求。
+    let params = ListParams::default().fields(&format!("metadata.name={name}"));
+    let list = Api::<ConfigMap>::namespaced(client.clone(), namespace)
+        .list(&params)
+        .await
+        .map_err(|e| format!("读取 ConfigMap {namespace}/{name} 失败：{e}"))?;
+    let cm = list
+        .items
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("ConfigMap {namespace}/{name} 不存在"))?;
+    let yaml = cm
+        .data
+        .as_ref()
+        .and_then(|d| d.get(crate::config::TARGETS_KEY))
+        .ok_or_else(|| format!("ConfigMap 缺少 {} 键", crate::config::TARGETS_KEY))?;
+    parse_targets(yaml).map_err(|e| e.to_string())
+}
+
+fn print(item: &Item) {
+    match item.level {
+        Level::Ok => style::ok(&item.text),
+        Level::Info => eprintln!("{} {}", style::paint("·", style::DIM), item.text),
+        Level::Warn => style::warn(&item.text),
+        Level::Fail => style::fail(&item.text),
+    }
+}
+
+fn section(title: &str) {
+    eprintln!("\n{}", style::bold(&style::paint(title, style::BRAND)));
+}
+
+pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
+    let mut settings = Settings::resolve(HostEnv::load(&args.env_file));
+    if let Some(p) = args.targets_file {
+        settings.targets_file = Some(p);
+    }
+    if let Some(p) = args.heartbeats_file {
+        settings.heartbeats_file = p;
+    }
+    if let Some(p) = args.kubeconfig {
+        settings.kubeconfig = Some(p);
+    }
+    let mut items = Vec::new();
+    let mut emit = |item: Item| {
+        print(&item);
+        items.push(item);
+    };
+
+    section("环境");
+    match (&settings.env.error, settings.env.loaded) {
+        (Some(e), _) => emit(Item::new(
+            Level::Warn,
+            format!(
+                "读不了环境文件 {}（{e}），多半需要 sudo；改用当前进程的环境变量",
+                settings.env.path.display()
+            ),
+        )),
+        (None, true) => emit(Item::new(
+            Level::Ok,
+            format!("环境文件 {}", settings.env.path.display()),
+        )),
+        (None, false) => emit(Item::new(
+            Level::Info,
+            format!(
+                "没有环境文件 {}，使用当前进程的环境变量",
+                settings.env.path.display()
+            ),
+        )),
+    }
+    match &settings.cluster {
+        Some(c) => emit(Item::new(Level::Ok, format!("集群名 {c}"))),
+        None => emit(Item::new(
+            Level::Fail,
+            "未设置 CLUSTER，`pawpulse run` 无法启动",
+        )),
+    }
+
+    match &settings.node_name {
+        Some(n) => emit(Item::new(Level::Ok, format!("节点名 {n}"))),
+        None => emit(Item::new(Level::Fail, "无法确定节点名，请设置 NODE_NAME")),
+    }
+    // 只在由 systemd 管理的宿主机上有意义：单元去掉了全部 capability。
+    if settings.env.loaded && cfg!(target_os = "linux") {
+        let files = [
+            settings.kubeconfig.as_deref(),
+            settings.targets_file.as_deref(),
+            Some(settings.heartbeats_file.as_path()),
+        ];
+        for path in files.into_iter().flatten() {
+            if let Err(e) = host::daemon_can_read(path) {
+                emit(Item::new(Level::Fail, e));
+            }
+        }
+    }
+
+    // 集群连接：离线模式跳过；ConfigMap 模式下 targets 也要靠它。
+    let client = if args.offline {
+        None
+    } else {
+        let connect = host::kube_client(settings.kubeconfig.as_deref());
+        match tokio::time::timeout(CLUSTER_TIMEOUT, connect).await {
+            Ok(Ok(c)) => Some(c),
+            Ok(Err(e)) => {
+                emit(Item::new(Level::Fail, format!("{e:#}")));
+                None
+            }
+            Err(_) => {
+                emit(Item::new(Level::Fail, "连接集群超时"));
+                None
+            }
+        }
+    };
+
+    section("配置");
+    eprintln!(
+        "{}",
+        style::paint(
+            &format!(
+                "  targets  {}\n  心跳     {}",
+                settings.targets_source(),
+                settings.heartbeats_file.display()
+            ),
+            style::DIM
+        )
+    );
+    let targets: Result<Vec<Target>, String> = match (&settings.targets_file, &client) {
+        (Some(path), _) => load_targets_file(path).map_err(|e| e.to_string()),
+        (None, Some(client)) => {
+            let load =
+                load_targets_configmap(client, &settings.namespace, &settings.targets_configmap);
+            tokio::time::timeout(CLUSTER_TIMEOUT, load)
+                .await
+                .unwrap_or_else(|_| Err("读取 ConfigMap 超时".into()))
+        }
+        (None, None) => Err("没有本地 targets 文件，又连不上集群读 ConfigMap".into()),
+    };
+    let heartbeats = load_heartbeats(&settings.heartbeats_file).map_err(|e| e.to_string());
+    for item in check_config(&targets, &heartbeats) {
+        emit(item);
+    }
+
+    if let Some(client) = &client {
+        section("集群");
+        let empty = Vec::new();
+        let check = check_cluster(
+            client,
+            settings.node_name.as_deref(),
+            targets.as_ref().unwrap_or(&empty),
+        );
+        match tokio::time::timeout(CLUSTER_TIMEOUT * 2, check).await {
+            Ok(found) => found.into_iter().for_each(&mut emit),
+            Err(_) => emit(Item::new(Level::Fail, "集群检查超时")),
+        }
+    }
+
+    let count = |l: Level| items.iter().filter(|i| i.level == l).count();
+    let (fails, warns) = (count(Level::Fail), count(Level::Warn));
+    eprintln!();
+    if fails > 0 {
+        bail!("检查未通过：{fails} 项失败，{warns} 项警告");
+    }
+    if warns > 0 {
+        style::warn(&format!("检查通过，但有 {warns} 项警告"));
+    } else {
+        style::ok("检查全部通过");
+    }
+    Ok(())
+}

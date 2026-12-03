@@ -2,16 +2,16 @@
 
 English | [简体中文](README.md)
 
-PawPulse is a lightweight monitoring agent that runs on every Kubernetes node (written in Rust, deployed as a DaemonSet). It decides, locally on each node, whether the Services you picked are healthy, and reports the result as heartbeats to [Better Stack](https://betterstack.com) and [Pulsetic](https://pulsetic.com).
+PawPulse is a lightweight monitoring agent that runs on every Kubernetes node (written in Rust, a single static binary). Install it directly on the nodes under systemd, or deploy it as a DaemonSet. It decides, locally on each node, whether the Services you picked are healthy, and reports the result as heartbeats to [Better Stack](https://betterstack.com) and [Pulsetic](https://pulsetic.com).
 
 The problem it solves: external uptime checks only see your ingress. They can't tell you that a Service has no usable backend on a particular node. PawPulse looks from inside the cluster, and you don't need to run a Prometheus stack for it.
 
-> **Status**: all unit and end-to-end tests (with a fake prober and fake sinks) pass, but PawPulse has not yet run on a real cluster and has not sent a real request to Better Stack or Pulsetic. Go through the verification steps in the [deployment guide](docs/deploy.en.md) before relying on it.
+> **Status**: all unit tests pass, and the full host deployment flow has been run end to end in a "k3s container + systemd container" setup against a fake heartbeat receiver. PawPulse has not yet run on a production cluster and has not sent a real request to Better Stack or Pulsetic; the DaemonSet manifests have never been applied to a cluster. Go through the verification steps in the deployment guides before relying on it.
 
 ## How it works
 
 ```
-pawpulse discover (your machine)         pawpulse run (one Pod per node)
+pawpulse discover                        pawpulse run (one per node)
 ┌──────────────────────────┐          ┌─────────────────────────────────────┐
 │ reads Services            │          │ watches Service / EndpointSlice / Pod│
 │ you tick what to monitor  │  ──────▶ │ every 15s: count ready local backends│
@@ -20,8 +20,8 @@ pawpulse discover (your machine)         pawpulse run (one Pod per node)
                                       └─────────────────────────────────────┘
 ```
 
-1. **Discover**: run `pawpulse discover` on your machine. It lists Services using your kubeconfig, you tick the ones to monitor, and it writes a ConfigMap manifest. It only reads the cluster and only writes a local file.
-2. **Run**: `pawpulse run` in the DaemonSet reads that ConfigMap and evaluates only the targets that have backend Pods on its own node.
+1. **Discover**: run `pawpulse discover`. It lists Services using a kubeconfig, you tick the ones to monitor, and it writes a targets file. It only reads the cluster and only writes a local file.
+2. **Run**: `pawpulse run` on each node reads those targets (from a local file or a ConfigMap) and evaluates only the ones that have backend Pods on its own node.
 3. **Report**: on every state change immediately, then once every 60 seconds.
 
 ## Health rules
@@ -32,34 +32,69 @@ pawpulse discover (your machine)         pawpulse run (one Pod per node)
 - **Backends must have a readinessProbe.** For a Service without one, `discover` refuses to add it and the running agent reports it Down. Without a readinessProbe, `Ready` only means the container started.
 - **Nothing is reported before the first sync**, nor for a Service with no Pods on this node.
 
-## Quick start
+## Install
 
-You need Rust 1.94 or newer and a kubeconfig that can reach the cluster.
+The release page has binaries for Linux (amd64 / arm64, statically linked) and macOS (Apple Silicon). The install script downloads the right one, verifies its SHA-256, and puts it in `/usr/local/bin`:
 
 ```sh
-cargo build --release
-
-# See what is in the cluster (read-only, writes nothing)
-./target/release/pawpulse discover --dry-run
-
-# Pick interactively and write targets.yaml (a ConfigMap manifest)
-./target/release/pawpulse discover -o targets.yaml
-
-# Non-interactive
-./target/release/pawpulse discover -o targets.yaml \
-  --select mx-space/mx-server,yugabyte/yb-tserver --sinks betterstack,pulsetic
-
-# In CI: fail if any monitored Service lacks a readinessProbe
-./target/release/pawpulse discover --check --existing targets.yaml
+curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh | sh
 ```
 
-The interactive prompts and most log messages are currently in Chinese.
+Or build from source (Rust 1.94+): `cargo build --release`.
 
-For the full rollout, see the **[deployment guide](docs/deploy.en.md)**.
+## Quick start
+
+### On the cluster nodes (systemd)
+
+Run this on **every** node you want monitored:
+
+```sh
+# Download the binary, then install and start the systemd service
+curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh \
+  | sh -s -- --cluster my-cluster
+
+# Tick the Services to monitor; writes the file the daemon reads (picked up within 10s)
+sudo pawpulse discover -o /etc/pawpulse/targets.yaml
+
+# Fill in the heartbeat URLs (picked up within 60s)
+sudo vi /etc/pawpulse/heartbeats.yaml
+
+# Preflight: is the config complete, is the node name right, is the cluster reachable
+sudo pawpulse check
+```
+
+The full walkthrough (read-only kubeconfig, distributing config to several nodes, upgrades, uninstall) is in the **[host deployment guide](docs/host.en.md)**.
+
+### As a DaemonSet
+
+You build and push the image yourself; manifests are in `deploy/`. See the **[DaemonSet deployment guide](docs/deploy.en.md)**.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `pawpulse` | With no subcommand: opens the home screen showing the daemon's state, whether the config is complete, and how ready each Service is |
+| `pawpulse discover` | Lists the cluster's Services and writes a targets file from the ones you tick |
+| `pawpulse check` | Preflight: targets and heartbeats files agree, the node name matches the cluster, the cluster is reachable. Exits non-zero on any failure |
+| `pawpulse service install` | Installs and starts the systemd service (safe to rerun, which is how you upgrade; existing config is kept) |
+| `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | Day-to-day management of the daemon |
+| `pawpulse run` | Runs the agent in the foreground; this is what the daemon and the DaemonSet execute |
+
+Common `discover` invocations:
+
+```sh
+pawpulse discover --dry-run                       # look only, write nothing
+pawpulse discover -o targets.yaml                 # pick interactively
+pawpulse discover -o targets.yaml \
+  --select mx-space/mx-server,yugabyte/yb-tserver --sinks betterstack,pulsetic
+pawpulse discover --check --existing targets.yaml # CI: does every monitored Service have a readinessProbe
+```
+
+When stdout is not a terminal (pipes, scripts) the home screen falls back to printing help. Colours respect `NO_COLOR`. The interface, prompts and most log messages are currently in Chinese.
 
 ## Configuration
 
-### Targets (ConfigMap `pawpulse-targets`, key `targets.yaml`)
+### Targets (`/etc/pawpulse/targets.yaml`, or ConfigMap `pawpulse-targets`, key `targets.yaml`)
 
 ```yaml
 targets:
@@ -95,7 +130,7 @@ targets:
 
 Unknown fields are rejected. Changes to the ConfigMap are picked up automatically; if the new content is invalid, the previous configuration stays in effect and an error is logged.
 
-### Heartbeat URLs (Secret `pawpulse-heartbeats`, key `heartbeats.yaml`)
+### Heartbeat URLs (`/etc/pawpulse/heartbeats.yaml`, or Secret `pawpulse-heartbeats`, key `heartbeats.yaml`)
 
 ```yaml
 heartbeats:
@@ -108,16 +143,20 @@ metrics:                # optional: push metrics
     token: <SOURCE_TOKEN>
 ```
 
-Keys must match `service` in the targets. The file is checked every 60 seconds and reloaded when it changes. See `deploy/base/secret.example.yaml` for a template.
+Keys must match `service` in the targets (`pawpulse check` verifies this). The file is checked every 60 seconds and reloaded when it changes.
 
 ### Environment variables for `pawpulse run`
 
+Under systemd these live in `/etc/pawpulse/pawpulse.env`; run `sudo pawpulse service restart` after editing.
+
 | Variable | Default | Meaning |
 |---|---|---|
-| `NODE_NAME` | required | This node's name; the DaemonSet injects `spec.nodeName` |
+| `NODE_NAME` | lower-cased hostname | This node's name; must match `kubectl get nodes`. The DaemonSet injects `spec.nodeName` |
 | `CLUSTER` | required | Cluster name, used as a metric tag |
+| `KUBECONFIG` | — | kubeconfig used to reach the cluster; when unset, the in-cluster ServiceAccount |
+| `TARGETS_FILE` | — | Read targets from a local file. When unset, watch the ConfigMap below |
 | `NODE_IP` | — | Node IP |
-| `POD_NAMESPACE` | `pawpulse` | Namespace of the targets ConfigMap |
+| `POD_NAMESPACE` | `pawpulse` | Namespace of the targets ConfigMap (when `TARGETS_FILE` is unset) |
 | `TARGETS_CONFIGMAP` | `pawpulse-targets` | ConfigMap name |
 | `HEARTBEATS_FILE` | `/etc/pawpulse/secret/heartbeats.yaml` | Path of the heartbeats file |
 | `LOG_FORMAT` | `json` | `json` or `text` |
@@ -147,8 +186,9 @@ Pushed to Better Stack when `metrics.betterstack` is set (this needs a Prometheu
 
 ## Security
 
-- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`; the Role can only read the one ConfigMap `pawpulse-targets`. PawPulse cannot read any Secret through the API (heartbeat URLs arrive as a mounted volume).
-- The container runs as non-root (UID 65532) with a read-only root filesystem, all capabilities dropped, no hostNetwork, and no listening port.
+- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`; the Role can only read the one ConfigMap `pawpulse-targets`. PawPulse cannot read any Secret through the API (heartbeat URLs arrive as a mounted volume or a local file).
+- DaemonSet: the container runs as non-root (UID 65532) with a read-only root filesystem, all capabilities dropped, no hostNetwork, and no listening port.
+- systemd: runs as root (node kubeconfigs are usually readable by root only) but with every capability dropped, a read-only filesystem, and no listening port; `systemd-analyze security` rates it 3.5 (OK). Use `deploy/host/rbac.yaml` to give it a read-only kubeconfig instead of the admin one.
 - Heartbeat URLs and tokens never appear in logs.
 
 ## Development
@@ -159,18 +199,23 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Tests need no cluster and no network access. To release, tag a commit that is already merged into `main` with `vX.Y.Z`. `release.yml` first confirms the commit is on `main` and reruns the full CI; only when both pass does it build and push the arm64 and amd64 images.
+Tests need no cluster and no network access. To release, set the version in `Cargo.toml` to `X.Y.Z`, merge to `main`, and tag that commit `vX.Y.Z`. `release.yml` confirms the tag is on `main`, matches the version, and reruns the full CI; then it builds the binaries for each platform and publishes them to a GitHub Release together with `SHA256SUMS` and `install.sh`. No secrets are needed. The container image is optional: it is built and pushed only when the repository variable `IMAGE_REPOSITORY` (plus registry credentials) is set.
 
 ```
 src/
+  cli/home.rs        the home screen (full-screen UI when run without a subcommand)
   cli/discover.rs    the discover subcommand
+  cli/check.rs       the check subcommand
+  cli/service.rs     the service subcommand (systemd)
+  host.rs            conventional paths and env file for host deployment
   discovery/         watches the cluster, builds a per-node view of each Service
   collect/           HTTP/TCP probing, node metrics
   state.rs           health state machine (pure functions)
   sink/              Better Stack, Pulsetic, metrics push
   runtime.rs         scheduling: one evaluation loop per target
   config.rs          parsing and hot reload of targets / heartbeats
-deploy/              kustomize manifests, NetworkPolicy snippets, admission policy
+deploy/              kustomize manifests, read-only RBAC for host deployment, NetworkPolicy snippets, admission policy
+scripts/             install script, read-only kubeconfig generator
 .agents/             design docs, decision log, task cards (Chinese)
 ```
 

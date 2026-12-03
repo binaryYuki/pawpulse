@@ -10,6 +10,8 @@ deploy/
   overlays/lon1/
   netpol/                 NetworkPolicy 片段，需人工并入现有策略（见 netpol/README.md）
   policy/                 准入策略：强制工作负载配置 readinessProbe（可选，见 policy/README.md）
+  host/                   宿主机部署（二进制 + systemd）用的只读 ServiceAccount，配合
+                          scripts/host-kubeconfig.sh 生成 kubeconfig（见 docs/host.zh-CN.md）
 ```
 
 ## 本地渲染与校验
