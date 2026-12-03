@@ -1,8 +1,10 @@
-# PawPulse 部署教程
+# PawPulse 部署教程（DaemonSet）
 
 [English](deploy.en.md) | 简体中文
 
-从零把 PawPulse 部署到一个集群。清单按 kustomize + Flux + SOPS 的 gitops 流程组织；不用 Flux 的话，把"提交并等待同步"换成 `kubectl apply -k` 即可。
+> 不想维护镜像仓库的话，可以把二进制直接装在节点上由 systemd 管理，见[宿主机部署教程](host.zh-CN.md)。
+
+从零把 PawPulse 以 DaemonSet 部署到一个集群。清单按 kustomize + Flux + SOPS 的 gitops 流程组织；不用 Flux 的话，把"提交并等待同步"换成 `kubectl apply -k` 即可。
 
 > 本教程里的步骤没有在真实集群上完整走过一遍。第 8 步的验证不要跳过。
 
@@ -12,7 +14,7 @@
 |---|---|
 | Kubernetes 集群 | 准入策略（第 9 步，可选）需要 1.30+ |
 | `kubectl`、能访问集群的 kubeconfig | `discover` 需要 list/watch Service、Pod、EndpointSlice 的权限 |
-| Rust 1.94+ | 在本机构建 `pawpulse` 用来跑 `discover` |
+| `pawpulse` 二进制 | 在本机跑 `discover`。用[安装脚本](../README.md#安装)，或 Rust 1.94+ 自行构建 |
 | 镜像仓库 | 存放 PawPulse 镜像 |
 | Better Stack 和/或 Pulsetic 账号 | 用来创建心跳 |
 | SOPS + age（使用 gitops 时） | 加密心跳 Secret |
@@ -76,7 +78,7 @@ sops --encrypt --in-place heartbeats-<cluster>.secret.yaml
 
 ## 4. 发布镜像
 
-在 GitHub 仓库里配置：
+`release.yml` 默认只发布二进制；在 GitHub 仓库里配置下面这些之后，打 tag 时才会同时构建并推送镜像：
 
 | 类型 | 名称 | 示例 |
 |---|---|---|
@@ -84,13 +86,13 @@ sops --encrypt --in-place heartbeats-<cluster>.secret.yaml
 | 变量 | `REGISTRY_HOST` | `registry.example.com` |
 | 密钥 | `REGISTRY_USERNAME`、`REGISTRY_PASSWORD` | |
 
-然后给**已经合并进 `main`** 的提交打 tag：
+然后给**已经合并进 `main`** 的提交打 tag（必须与 `Cargo.toml` 的版本号一致）：
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
-`release.yml` 会依次检查：tag 的提交在 `main` 上、完整 CI 通过。两项都过才构建并推送 `linux/arm64` 和 `linux/amd64` 镜像，tag 为版本号（`0.1.0`）和 `sha-<短哈希>`，不推 `latest`。
+`release.yml` 会依次检查：tag 的提交在 `main` 上、tag 与版本号一致、完整 CI 通过。都过才构建并推送 `linux/arm64` 和 `linux/amd64` 镜像，tag 为版本号（`0.1.0`）和 `sha-<短哈希>`，不推 `latest`。
 
 也可以本地构建：
 

@@ -1,8 +1,10 @@
-# PawPulse deployment guide
+# PawPulse deployment guide (DaemonSet)
 
 English | [简体中文](deploy.zh-CN.md)
 
-How to deploy PawPulse to a cluster from scratch. The manifests are laid out for a kustomize + Flux + SOPS gitops flow. If you don't use Flux, replace "commit and wait for the sync" with `kubectl apply -k`.
+> If you would rather not maintain a container registry, install the binary directly on the nodes under systemd instead: see the [host deployment guide](host.en.md).
+
+How to deploy PawPulse to a cluster as a DaemonSet, from scratch. The manifests are laid out for a kustomize + Flux + SOPS gitops flow. If you don't use Flux, replace "commit and wait for the sync" with `kubectl apply -k`.
 
 > These steps have not been run end to end on a real cluster. Do not skip the verification in step 8.
 
@@ -12,7 +14,7 @@ How to deploy PawPulse to a cluster from scratch. The manifests are laid out for
 |---|---|
 | A Kubernetes cluster | The admission policy (step 9, optional) needs 1.30+ |
 | `kubectl` and a kubeconfig that reaches the cluster | `discover` needs list/watch on Services, Pods, and EndpointSlices |
-| Rust 1.94+ | To build `pawpulse` locally for `discover` |
+| The `pawpulse` binary | To run `discover` locally. Use the [install script](../README.en.md#install), or build it with Rust 1.94+ |
 | A container registry | To host the PawPulse image |
 | A Better Stack and/or Pulsetic account | To create heartbeats |
 | SOPS + age (with gitops) | To encrypt the heartbeat Secret |
@@ -76,7 +78,7 @@ sops --encrypt --in-place heartbeats-<cluster>.secret.yaml
 
 ## 4. Publish the image
 
-Configure the GitHub repository:
+By default `release.yml` publishes binaries only. It also builds and pushes the image on a tag once the GitHub repository has these configured:
 
 | Kind | Name | Example |
 |---|---|---|
@@ -84,13 +86,13 @@ Configure the GitHub repository:
 | Variable | `REGISTRY_HOST` | `registry.example.com` |
 | Secret | `REGISTRY_USERNAME`, `REGISTRY_PASSWORD` | |
 
-Then tag a commit that is **already merged into `main`**:
+Then tag a commit that is **already merged into `main`** (the tag must match the version in `Cargo.toml`):
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.2.0 && git push origin v0.2.0
 ```
 
-`release.yml` checks that the tagged commit is on `main` and that the full CI passes. Only then does it build and push `linux/arm64` and `linux/amd64` images, tagged with the version (`0.1.0`) and `sha-<short hash>`. It never pushes `latest`.
+`release.yml` checks that the tagged commit is on `main`, that the tag matches the version, and that the full CI passes. Only then does it build and push `linux/arm64` and `linux/amd64` images, tagged with the version (`0.1.0`) and `sha-<short hash>`. It never pushes `latest`.
 
 You can also build locally:
 

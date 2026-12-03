@@ -1,0 +1,66 @@
+# 宿主机部署（二进制 + systemd）用的只读身份。
+#
+# 什么时候需要：节点上没有管理员 kubeconfig（例如 k3s 的 agent 节点），或者不想让守护进程
+# 拿着管理员凭据。server 节点上图省事可以直接用 /etc/rancher/k3s/k3s.yaml，不需要这份清单。
+#
+#   kubectl apply -f deploy/host/rbac.yaml
+#   scripts/host-kubeconfig.sh > kubeconfig      # 然后拷到各节点的 /etc/pawpulse/kubeconfig
+#
+# 权限与 DaemonSet 部署的 ClusterRole（deploy/base/clusterrole.yaml）相同，改动时两边一起改。
+# 不含 secrets、nodes、通配符；targets 来自节点上的本地文件，所以也不需要读 ConfigMap。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pawpulse-host
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+---
+# 长期有效的 ServiceAccount token（`kubectl create token` 签出来的会过期，不适合守护进程）。
+# 吊销方法：删除这个 Secret。
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pawpulse-host-token
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+  annotations:
+    kubernetes.io/service-account.name: pawpulse-host
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pawpulse-host
+  labels:
+    app.kubernetes.io/name: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: ["services", "pods"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pawpulse-host
+  labels:
+    app.kubernetes.io/name: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pawpulse-host
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse-host
+    namespace: pawpulse

@@ -1,15 +1,20 @@
 name: Release
 
-# 打 tag v* 时构建并推送多架构镜像。
-# 需要在仓库配置：
-#   变量 IMAGE_REPOSITORY   例如 registry.example.com/org/pawpulse（不含 tag）
-#   变量 REGISTRY_HOST      例如 registry.example.com
-#   密钥 REGISTRY_USERNAME / REGISTRY_PASSWORD
-# 不推 latest。
+# 打 tag v* 时构建各平台的二进制，发布到 GitHub Release。不需要配置任何密钥。
 #
-# 发布门禁（两项都过才会构建和推送）：
+# 产物（文件名不带版本号，所以 releases/latest/download/<文件名> 是稳定地址）：
+#   pawpulse-linux-amd64.tar.gz   静态链接（musl），集群节点用
+#   pawpulse-linux-arm64.tar.gz   同上
+#   pawpulse-darwin-arm64.tar.gz  在自己电脑上跑 discover / 首页
+#   SHA256SUMS                    上面三个包的校验和
+#   install.sh                    安装脚本
+#
+# 发布门禁（都过才会构建）：
 #   1. tag 指向的提交必须已经合并进 main；
-#   2. 对该提交重新跑一遍完整 CI（fmt / clippy / test / 清单检查）且全部通过。
+#   2. tag 必须等于 Cargo.toml 里的版本号（否则 `pawpulse --version` 会和发布页对不上）；
+#   3. 对该提交重新跑一遍完整 CI 且全部通过。
+#
+# 容器镜像是可选的：只有配置了仓库变量 IMAGE_REPOSITORY 才会构建，见文件末尾。
 on:
   push:
     tags: ["v*"]
@@ -18,8 +23,8 @@ permissions:
   contents: read
 
 jobs:
-  on-main:
-    name: tag 必须在 main 上
+  gate:
+    name: tag 在 main 上且与版本号一致
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,9 +34,16 @@ jobs:
       - name: 检查 tag 提交是 origin/main 的祖先
         run: |
           set -euo pipefail
-          git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::tag $GITHUB_REF_NAME 指向的提交 $GITHUB_SHA 还没有合并进 main，拒绝发布"
+            exit 1
+          fi
+      - name: 检查 tag 与 Cargo.toml 版本一致
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag 是 $GITHUB_REF_NAME，但 Cargo.toml 的版本是 $version（应打 tag v$version）"
             exit 1
           fi
 
@@ -39,8 +51,96 @@ jobs:
     name: CI 必须全部通过
     uses: ./.github/workflows/ci.yml
 
+  build:
+    name: 构建 ${{ matrix.name }}
+    needs: [gate, ci]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - { name: linux-amd64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04, target: aarch64-unknown-linux-musl }
+          - { name: darwin-arm64, os: macos-15, target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.1"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # Linux 用 cargo-zigbuild 交叉到 musl：zig 自带各架构的 musl 工具链，
+      # aws-lc-sys 的 C 代码不需要另装交叉 gcc。版本与 Dockerfile 保持一致。
+      - name: 安装 cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          pip install --user --break-system-packages "ziglang==0.17.1" "cargo-zigbuild==0.24.1"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: 构建（Linux，静态链接）
+        if: runner.os == 'Linux'
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: 构建（macOS）
+        if: runner.os == 'macOS'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          tar -C "target/${{ matrix.target }}/release" -czf "pawpulse-${{ matrix.name }}.tar.gz" pawpulse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pawpulse-${{ matrix.name }}
+          path: pawpulse-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: 发布到 GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 生成校验和
+        run: |
+          set -euo pipefail
+          cp scripts/install.sh dist/
+          cd dist
+          sha256sum pawpulse-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 预发布版本（v1.2.3-rc1）标成 prerelease，否则会变成 latest，被安装脚本默认装上。
+          prerelease=()
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" "${prerelease[@]}"
+
+  # 可选：DaemonSet 部署方式需要的多架构镜像。没有配置仓库变量 IMAGE_REPOSITORY 时整个 job 跳过。
+  # 需要：变量 IMAGE_REPOSITORY（如 registry.example.com/org/pawpulse，不含 tag）、REGISTRY_HOST，
+  #       密钥 REGISTRY_USERNAME / REGISTRY_PASSWORD。不推 latest。
   image:
-    needs: [on-main, ci]
+    name: 容器镜像（可选）
+    if: vars.IMAGE_REPOSITORY != ''
+    needs: [gate, ci]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

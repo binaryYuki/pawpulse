@@ -2,16 +2,16 @@
 
 [English](README.en.md) | 简体中文
 
-PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，DaemonSet 部署）。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com) 和 [Pulsetic](https://pulsetic.com)。
+PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，单个静态二进制）。可以直接装在节点上由 systemd 管理，也可以用 DaemonSet 部署。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com) 和 [Pulsetic](https://pulsetic.com)。
 
 它解决的问题：外部拨测只能看到入口，看不到集群内部某个 Service 在某个节点上已经没有可用后端。PawPulse 从集群内部看，并且不需要在集群里再部署一套 Prometheus。
 
-> **状态**：单元测试和端到端测试（假探测、假 sink）全部通过，但还没有在真实集群上运行过，也没有向 Better Stack / Pulsetic 发过真实请求。上线前请按[部署教程](docs/deploy.zh-CN.md)的验证步骤逐项确认。
+> **状态**：单元测试全部通过；宿主机部署的完整流程在"k3s 容器 + systemd 容器"里对着假的心跳接收端跑通过。还没有在生产集群上运行过，也没有向 Better Stack / Pulsetic 发过真实请求；DaemonSet 清单没有在集群上 apply 过。上线前请按部署教程的验证步骤逐项确认。
 
 ## 工作方式
 
 ```
-pawpulse discover（你的电脑）            pawpulse run（每个节点一个 Pod）
+pawpulse discover                      pawpulse run（每个节点一个）
 ┌──────────────────────────┐          ┌────────────────────────────────────┐
 │ 读集群里的 Service        │          │ watch Service / EndpointSlice / Pod │
 │ 你勾选要监控的             │  ──────▶ │ 每 15s 评估本节点上的就绪后端数       │
@@ -20,8 +20,8 @@ pawpulse discover（你的电脑）            pawpulse run（每个节点一个
                                       └────────────────────────────────────┘
 ```
 
-1. **发现**：在你的电脑上运行 `pawpulse discover`，它用本机 kubeconfig 列出 Service，你勾选要监控的，生成一份 ConfigMap 清单。它只读集群、只写本地文件。
-2. **运行**：DaemonSet 里的 `pawpulse run` 读这份 ConfigMap，只评估后端 Pod 在本节点上的 target。
+1. **发现**：运行 `pawpulse discover`，它用 kubeconfig 列出 Service，你勾选要监控的，生成一份 targets 文件。它只读集群、只写本地文件。
+2. **运行**：每个节点上的 `pawpulse run` 读这份 targets（本地文件或 ConfigMap），只评估后端 Pod 在本节点上的 target。
 3. **上报**：状态变化时立即上报，之后每 60 秒上报一次。
 
 ## 健康判定规则
@@ -32,32 +32,69 @@ pawpulse discover（你的电脑）            pawpulse run（每个节点一个
 - **后端必须配置 readinessProbe。** 没配的 Service，`discover` 拒绝纳管，运行时报 Down。原因是没有 readinessProbe 时 `Ready` 只代表容器在跑。
 - **首次同步完成前不上报**；本节点没有该 Service 的 Pod 时也不上报。
 
-## 快速开始
+## 安装
 
-需要 Rust 1.94 或更新版本，以及一个能访问集群的 kubeconfig。
+发布页提供 Linux（amd64 / arm64，静态链接）和 macOS（Apple Silicon）的二进制。安装脚本会下载对应平台的包、校验 SHA-256，装到 `/usr/local/bin`：
 
 ```sh
-cargo build --release
-
-# 看看集群里有什么（只读，不写文件）
-./target/release/pawpulse discover --dry-run
-
-# 交互式勾选，生成 targets.yaml（ConfigMap 清单）
-./target/release/pawpulse discover -o targets.yaml
-
-# 不交互，直接指定
-./target/release/pawpulse discover -o targets.yaml \
-  --select mx-space/mx-server,yugabyte/yb-tserver --sinks betterstack,pulsetic
-
-# CI 里检查已纳管的服务是否都配了 readinessProbe（有违规则非零退出）
-./target/release/pawpulse discover --check --existing targets.yaml
+curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh | sh
 ```
 
-完整上线流程见 **[部署教程](docs/deploy.zh-CN.md)**。
+也可以从源码构建（需要 Rust 1.94+）：`cargo build --release`。
+
+## 快速开始
+
+### 装在集群节点上（systemd）
+
+在**每个**要监控的节点上执行：
+
+```sh
+# 下载二进制，并安装、启动 systemd 服务
+curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh \
+  | sh -s -- --cluster my-cluster
+
+# 勾选要监控的服务，写进守护进程读的那份文件（10 秒内自动生效）
+sudo pawpulse discover -o /etc/pawpulse/targets.yaml
+
+# 填入心跳 URL（60 秒内自动生效）
+sudo vi /etc/pawpulse/heartbeats.yaml
+
+# 体检：配置是否齐全、节点名对不对、集群连不连得上
+sudo pawpulse check
+```
+
+完整步骤（只读 kubeconfig、多节点分发配置、升级与卸载）见 **[宿主机部署教程](docs/host.zh-CN.md)**。
+
+### 用 DaemonSet 部署
+
+需要自己构建并推送镜像，清单在 `deploy/`，流程见 **[DaemonSet 部署教程](docs/deploy.zh-CN.md)**。
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| `pawpulse` | 不带子命令：打开首页，查看守护进程状态、配置是否齐全、各 Service 的就绪情况 |
+| `pawpulse discover` | 列出集群里的 Service，勾选后生成 targets 文件 |
+| `pawpulse check` | 体检：校验 targets 与心跳文件是否对得上、节点名是否与集群一致、集群连通性；有失败项时非零退出 |
+| `pawpulse service install` | 安装为 systemd 服务并启动（可重复执行，用于升级；已有配置保留） |
+| `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | 守护进程的日常管理 |
+| `pawpulse run` | 前台运行 agent，守护进程和 DaemonSet 执行的就是它 |
+
+`discover` 的常用写法：
+
+```sh
+pawpulse discover --dry-run                       # 只看，不写文件
+pawpulse discover -o targets.yaml                 # 交互式勾选
+pawpulse discover -o targets.yaml \
+  --select mx-space/mx-server,yugabyte/yb-tserver --sinks betterstack,pulsetic
+pawpulse discover --check --existing targets.yaml # CI：已纳管的服务都配了 readinessProbe 吗
+```
+
+首页在不是终端的环境里（管道、脚本）会退回打印帮助。颜色遵守 `NO_COLOR`。
 
 ## 配置
 
-### targets（ConfigMap `pawpulse-targets`，key `targets.yaml`）
+### targets（`/etc/pawpulse/targets.yaml`，或 ConfigMap `pawpulse-targets` 的 key `targets.yaml`）
 
 ```yaml
 targets:
@@ -91,9 +128,9 @@ targets:
 | `probe.interval` | `30s` | 仅 `always` 模式下是评估周期 |
 | `probe.timeout` | `5s` | 必须小于 `interval` |
 
-配置有未知字段会被拒绝。ConfigMap 更新后自动生效；新内容不合法时保留旧配置并记错误日志。
+配置有未知字段会被拒绝。文件（10 秒内）或 ConfigMap 更新后自动生效；新内容不合法时保留旧配置并记错误日志。本地文件既可以是纯 `targets.yaml`，也可以是 `discover` 生成的 ConfigMap 清单。
 
-### 心跳地址（Secret `pawpulse-heartbeats`，key `heartbeats.yaml`）
+### 心跳地址（`/etc/pawpulse/heartbeats.yaml`，或 Secret `pawpulse-heartbeats` 的 key `heartbeats.yaml`）
 
 ```yaml
 heartbeats:
@@ -106,16 +143,20 @@ metrics:                # 可选：上报指标
     token: <SOURCE_TOKEN>
 ```
 
-键必须与 targets 里的 `service` 一致。文件每 60 秒检查一次，变化后自动重新加载。模板见 `deploy/base/secret.example.yaml`。
+键必须与 targets 里的 `service` 一致（`pawpulse check` 会核对）。文件每 60 秒检查一次，变化后自动重新加载。
 
 ### `pawpulse run` 的环境变量
 
+systemd 部署时写在 `/etc/pawpulse/pawpulse.env`，改完执行 `sudo pawpulse service restart`。
+
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `NODE_NAME` | 必填 | 本节点名，DaemonSet 里由 `spec.nodeName` 注入 |
+| `NODE_NAME` | 小写主机名 | 本节点名，必须与 `kubectl get nodes` 一致。DaemonSet 里由 `spec.nodeName` 注入 |
 | `CLUSTER` | 必填 | 集群名，作为指标标签 |
+| `KUBECONFIG` | — | 访问集群用的 kubeconfig；不设时使用集群内 ServiceAccount |
+| `TARGETS_FILE` | — | 从本地文件读 targets。不设时 watch 下面的 ConfigMap |
 | `NODE_IP` | — | 节点 IP |
-| `POD_NAMESPACE` | `pawpulse` | targets ConfigMap 所在 namespace |
+| `POD_NAMESPACE` | `pawpulse` | targets ConfigMap 所在 namespace（未设 `TARGETS_FILE` 时） |
 | `TARGETS_CONFIGMAP` | `pawpulse-targets` | ConfigMap 名 |
 | `HEARTBEATS_FILE` | `/etc/pawpulse/secret/heartbeats.yaml` | 心跳文件路径 |
 | `LOG_FORMAT` | `json` | `json` 或 `text` |
@@ -145,8 +186,9 @@ metrics:                # 可选：上报指标
 
 ## 安全
 
-- 只读权限：ClusterRole 只能 list/watch `services`、`pods`、`endpointslices`；Role 只能读 `pawpulse-targets` 这一个 ConfigMap。不能读任何 Secret（心跳地址通过卷挂载）。
-- 容器以非 root（UID 65532）运行，根文件系统只读，丢弃全部 capabilities，不使用 hostNetwork，不监听任何端口。
+- 只读权限：ClusterRole 只能 list/watch `services`、`pods`、`endpointslices`；Role 只能读 `pawpulse-targets` 这一个 ConfigMap。不能读任何 Secret（心跳地址通过卷挂载或本地文件提供）。
+- DaemonSet：容器以非 root（UID 65532）运行，根文件系统只读，丢弃全部 capabilities，不使用 hostNetwork，不监听任何端口。
+- systemd：以 root 运行（节点上的 kubeconfig 通常只有 root 能读），但去掉了全部 capabilities，文件系统只读，不监听任何端口；`systemd-analyze security` 评分 3.5（OK）。不想给管理员 kubeconfig 时用 `deploy/host/rbac.yaml` 生成只读的。
 - 心跳 URL 和 token 不会出现在日志里。
 
 ## 开发
@@ -157,18 +199,23 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-测试不需要集群，也不访问外网。发布：给已合并进 `main` 的提交打 `vX.Y.Z` tag，`release.yml` 会先确认该提交在 `main` 上并重跑完整 CI，全部通过后才构建并推送 arm64 + amd64 镜像。
+测试不需要集群，也不访问外网。发布：把 `Cargo.toml` 的版本号改成 `X.Y.Z`，合并进 `main` 后给该提交打 `vX.Y.Z` tag。`release.yml` 会确认 tag 在 `main` 上、与版本号一致并重跑完整 CI，全部通过后构建各平台二进制，连同 `SHA256SUMS` 和 `install.sh` 发布到 GitHub Release，不需要配置任何密钥。容器镜像是可选的：只有设置了仓库变量 `IMAGE_REPOSITORY`（以及仓库凭据）才会构建推送。
 
 ```
 src/
+  cli/home.rs        首页（不带子命令时的全屏界面）
   cli/discover.rs    discover 子命令
+  cli/check.rs       check 子命令
+  cli/service.rs     service 子命令（systemd）
+  host.rs            宿主机部署的约定路径、环境文件
   discovery/         watch 集群，生成每个 Service 的本节点视图
   collect/           HTTP/TCP 探测、节点指标
   state.rs           健康状态机（纯函数）
   sink/              Better Stack、Pulsetic、指标推送
   runtime.rs         调度：每个 target 一个评估循环
   config.rs          targets / heartbeats 解析与热加载
-deploy/              kustomize 清单、NetworkPolicy 片段、准入策略
+deploy/              kustomize 清单、宿主机部署用的只读 RBAC、NetworkPolicy 片段、准入策略
+scripts/             安装脚本、只读 kubeconfig 生成脚本
 .agents/             设计文档、决策记录、任务卡
 ```
 

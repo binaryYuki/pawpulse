@@ -33,6 +33,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # 安装脚本会被用户直接管道执行，语法和常见陷阱要在合并前拦住（runner 自带 shellcheck）
+      - run: shellcheck scripts/*.sh
 
   manifests:
     name: kustomize 渲染与静态检查

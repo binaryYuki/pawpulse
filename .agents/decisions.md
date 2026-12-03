@@ -93,6 +93,20 @@ D8 把 Up/Down 交给 Pod 的 Ready 条件，没配 readinessProbe 的服务 Rea
 - **准入策略：** `deploy/policy/` 提供 ValidatingAdmissionPolicy，默认 `Warn, Audit`，改 `Deny` 由人决定。不在 kustomization 里。
 - `mode: always` 保留为人工选项（额外验证业务接口），不能替代 readinessProbe。
 
+### D10. 以二进制发布，新增宿主机部署方式（2026-12-03，用户决定）
+
+起因：v0.1.0 的 release 卡在 `docker/login-action`（镜像仓库凭据是未完成的人工闸门），用户要求改为发布二进制、提供 systemd 守护进程，并在不带子命令时显示终端界面。
+
+- **发布物改为二进制。** `release.yml` 构建 linux-amd64 / linux-arm64（musl 静态）和 darwin-arm64，连同 `SHA256SUMS`、`install.sh` 发到 GitHub Release，不需要任何密钥。镜像 job 保留但变为可选：只有设置了仓库变量 `IMAGE_REPOSITORY` 才运行。新增门禁：tag 必须等于 `Cargo.toml` 的版本号。
+- **宿主机模式。** `pawpulse run` 新增 `TARGETS_FILE`（本地文件，10s 轮询 mtime 热加载，语义与 ConfigMap watch 相同）；`NODE_NAME` 改为可选，缺省取小写主机名。DaemonSet 方式不受影响，`deploy/` 原样保留。
+- **`pawpulse service`**：生成 systemd 单元、`/etc/pawpulse/pawpulse.env` 和配置模板；重复执行即升级，已有配置保留。单元以 root 运行（节点 kubeconfig 只有 root 可读）但去掉全部 capability，因此读不了属主非 root 的 0600 文件，`service install` 和 `check` 会提前报错。
+- **`pawpulse check`**：targets 与心跳文件交叉核对、用 Pod 的 `spec.nodeName` 反查节点名是否与集群一致（最小权限的 SA 没有 nodes 权限）、Service 是否存在。
+- **`deploy/host/rbac.yaml` + `scripts/host-kubeconfig.sh`**：给宿主机进程用的只读 ServiceAccount 与长期 token，规则与 DaemonSet 的 ClusterRole 相同。
+- **首页**（`src/cli/home.rs`，ratatui）：只读，展示守护进程、配置、集群三块状态和服务表；就绪数是全集群合计，不参与判定。非终端环境退回打印帮助。
+- 版本号升到 0.2.0。
+
+验证：在"k3s 容器 + 带 systemd 的 Debian 容器"里用只读 kubeconfig 跑通了安装脚本、discover、check、心跳 GET、`/fail` 带原因、升级、卸载（接收端是本地假服务）。没有覆盖：真实的 Better Stack / Pulsetic、amd64 与 macOS 的 CI 构建、节点到 Pod IP 的探测。
+
 ## 待确认（需要人来验证或决定）
 
 ### Q1. Pulsetic 是否有创建心跳的 API、是否有显式失败端点

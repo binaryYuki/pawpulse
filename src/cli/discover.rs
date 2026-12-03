@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::Args;
 
+pub use crate::config::extract_targets_yaml;
 use crate::config::{TARGETS_KEY, parse_targets};
 use crate::model::{
     DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, ProbeKind, ProbeMode, ProbeSpec, Scheme,
@@ -314,19 +315,6 @@ pub fn render_configmap(targets: &[Target], name: &str, namespace: &str) -> Stri
     s
 }
 
-/// 从已有文件里取出 targets 正文：既接受 ConfigMap 清单，也接受纯 targets.yaml。
-pub fn extract_targets_yaml(text: &str) -> Result<String, String> {
-    let value: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(text).map_err(|e| format!("不是合法的 YAML: {e}"))?;
-    match value.get("data").and_then(|d| d.get(TARGETS_KEY)) {
-        Some(inner) => inner
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("data.\"{TARGETS_KEY}\" 不是字符串")),
-        None => Ok(text.to_owned()),
-    }
-}
-
 fn load_existing(path: &Path) -> anyhow::Result<Vec<Target>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?;
@@ -414,7 +402,7 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
     std::fs::write(&args.output, manifest)
         .with_context(|| format!("写入 {} 失败", args.output.display()))?;
     eprintln!(
-        "已写入 {}（{} 个 target）。下一步：为每个 target 建心跳并填写 heartbeats.yaml，然后提交到 gitops 仓库。",
+        "已写入 {}（{} 个 target）。下一步：为每个 target 建心跳并填写 heartbeats.yaml，然后运行 `pawpulse check`。",
         args.output.display(),
         targets.len()
     );

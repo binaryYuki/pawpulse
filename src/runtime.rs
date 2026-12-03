@@ -7,11 +7,13 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context;
 use clap::{Args, ValueEnum};
 use futures::future::{BoxFuture, join_all};
 use tokio::sync::{mpsc, watch};
@@ -45,9 +47,9 @@ pub enum LogFormat {
 
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
-    /// 本节点名（downward API spec.nodeName）
+    /// 本节点名。集群内由 downward API（spec.nodeName）注入；宿主机上缺省取小写主机名
     #[arg(long, env = "NODE_NAME")]
-    pub node_name: String,
+    pub node_name: Option<String>,
     /// 本节点 IP（downward API status.hostIP）
     #[arg(long, env = "NODE_IP")]
     pub node_ip: Option<IpAddr>,
@@ -59,6 +61,9 @@ pub struct RunArgs {
     pub cluster: String,
     #[arg(long, env = "TARGETS_CONFIGMAP", default_value = "pawpulse-targets")]
     pub targets_configmap: String,
+    /// 从本地文件读 targets 并热加载（宿主机模式）；不设则 watch 上面的 ConfigMap
+    #[arg(long, env = "TARGETS_FILE")]
+    pub targets_file: Option<PathBuf>,
     #[arg(
         long,
         env = "HEARTBEATS_FILE",
@@ -483,18 +488,30 @@ async fn reporter_loop(mut rx: mpsc::Receiver<(Target, TargetState)>, sinks: Vec
 
 pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     init_logging(args.log_format);
+    // 空字符串（环境文件里留空的 `NODE_NAME=`）按未设置处理。
+    let node_name = args
+        .node_name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(crate::host::hostname)
+        .context("无法确定节点名：请用 --node-name 或环境变量 NODE_NAME 指定")?;
     info!(
         version = env!("CARGO_PKG_VERSION"),
-        node = %args.node_name,
+        node = %node_name,
         cluster = %args.cluster,
-        namespace = %args.namespace,
+        targets = %match &args.targets_file {
+            Some(p) => format!("file:{}", p.display()),
+            None => format!("configmap:{}/{}", args.namespace, args.targets_configmap),
+        },
         "pawpulse 启动"
     );
 
-    let client = kube::Client::try_default().await?;
-    let snapshot = crate::discovery::spawn_discovery(client.clone(), Some(args.node_name.clone()));
-    let targets =
-        crate::config::spawn_config_watch(client, &args.namespace, &args.targets_configmap);
+    let client = crate::host::kube_client(None).await?;
+    let snapshot = crate::discovery::spawn_discovery(client.clone(), Some(node_name.clone()));
+    let targets = match &args.targets_file {
+        Some(path) => crate::config::spawn_targets_file_watch(path.clone()),
+        None => crate::config::spawn_config_watch(client, &args.namespace, &args.targets_configmap),
+    };
 
     let heartbeats = spawn_heartbeats_reload(args.heartbeats_file.clone());
     let http = reqwest::Client::builder()
@@ -505,7 +522,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 
     let mut base_tags = Tags::new();
     base_tags.insert("cluster", args.cluster.clone());
-    base_tags.insert("node", args.node_name.clone());
+    base_tags.insert("node", node_name);
 
     let (sample_tx, sample_rx) = mpsc::channel::<Vec<Sample>>(1024);
     let metrics_task = tokio::spawn(metrics_loop(sample_rx, metrics, base_tags.clone()));
@@ -556,7 +573,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
 fn init_logging(format: LogFormat) {
     use tracing_subscriber::{EnvFilter, fmt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    // 颜色只给终端：写进 journald 或容器日志的转义序列只会变成乱码。
+    let builder = fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr);
     let result = match format {
         LogFormat::Json => builder.json().try_init(),
         LogFormat::Text => builder.try_init(),
