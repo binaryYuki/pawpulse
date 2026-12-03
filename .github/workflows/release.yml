@@ -131,8 +131,14 @@ jobs:
           case "$GITHUB_REF_NAME" in
             *-*) prerelease=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
-            --title "$GITHUB_REF_NAME" "${prerelease[@]}"
+          # 在网页上手动建 Release 也会创建 tag 并触发本工作流：此时 Release 已经存在，
+          # 只需要把产物补传上去，而不是再建一次（会报 already exists）。
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes \
+              --title "$GITHUB_REF_NAME" "${prerelease[@]}"
+          fi
 
   # 可选：DaemonSet 部署方式需要的多架构镜像。没有配置仓库变量 IMAGE_REPOSITORY 时整个 job 跳过。
   # 需要：变量 IMAGE_REPOSITORY（如 registry.example.com/org/pawpulse，不含 tag）、REGISTRY_HOST，
