@@ -132,11 +132,41 @@ pub async fn kube_client(kubeconfig: Option<&Path>) -> anyhow::Result<kube::Clie
                 .await
                 .with_context(|| format!("kubeconfig {} 无效", path.display()))?
         }
-        None => kube::Config::infer()
-            .await
-            .context("找不到可用的 kubeconfig，也不在集群内（可用 KUBECONFIG 指定）")?,
+        // kube 的原始报错会把每种来源各说一遍，又长又重复；这里只留结论和怎么办。
+        None => kube::Config::infer().await.map_err(|_| {
+            anyhow::anyhow!(
+                "找不到 kubeconfig：没有设置 KUBECONFIG，~/.kube/config 不存在，也不在集群内。\n\
+                 请用 --kubeconfig <路径> 指定，例如 k3s 是 --kubeconfig /etc/rancher/k3s/k3s.yaml"
+            )
+        })?,
     };
     kube::Client::try_from(config).context("建立 kube 连接失败")
+}
+
+/// 人在终端里敲命令（discover、check、首页）时用哪份 kubeconfig。返回 `None` 表示交给 kube
+/// 的默认规则（`KUBECONFIG` 环境变量 → `~/.kube/config` → 集群内）。
+///
+/// 顺序：命令行给的 → 当前 shell 的 `KUBECONFIG` → 守护进程环境文件里的 → `~/.kube/config`
+/// → 各发行版的管理员 kubeconfig。最后一步是为了 k3s 这类节点：`sudo` 之后既没有
+/// `KUBECONFIG` 也没有 `/root/.kube/config`，但 `/etc/rancher/k3s/k3s.yaml` 就在那里。
+pub fn find_kubeconfig(explicit: Option<&Path>, env: &HostEnv) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_owned());
+    }
+    if std::env::var_os("KUBECONFIG").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    if let Some(p) = env.loaded.then(|| env.path_of("KUBECONFIG")).flatten() {
+        return Some(p);
+    }
+    let home_config = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".kube/config"));
+    if home_config.is_some_and(|p| p.exists()) {
+        return None;
+    }
+    KUBECONFIG_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
 }
 
 /// 当前 kubeconfig 的 context 名，只用于展示。
@@ -175,7 +205,12 @@ impl Settings {
         Self {
             cluster: env.get("CLUSTER"),
             node_name: env.get("NODE_NAME").or_else(hostname),
-            kubeconfig: env.path_of("KUBECONFIG"),
+            // 有环境文件时就是守护进程用的那份；没有时按人敲命令的规则去找。
+            kubeconfig: if env.loaded {
+                env.path_of("KUBECONFIG")
+            } else {
+                find_kubeconfig(None, &env)
+            },
             targets_file: env
                 .path_of("TARGETS_FILE")
                 .or_else(|| existing(TARGETS_FILE)),

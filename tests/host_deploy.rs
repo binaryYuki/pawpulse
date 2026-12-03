@@ -302,3 +302,24 @@ fn env_file_wins_over_the_calling_shell() {
     assert!(!env.loaded);
     assert!(env.get("PATH").is_some());
 }
+
+#[test]
+fn find_kubeconfig_prefers_explicit_then_env_file() {
+    use pawpulse::host::find_kubeconfig;
+
+    let env = HostEnv::from_vars(HashMap::from([(
+        "KUBECONFIG".to_owned(),
+        "/etc/pawpulse/kubeconfig".to_owned(),
+    )]));
+    assert_eq!(
+        find_kubeconfig(Some(Path::new("/tmp/k.yaml")), &env).as_deref(),
+        Some(Path::new("/tmp/k.yaml"))
+    );
+    // 当前 shell 没有设置 KUBECONFIG 时，用守护进程环境文件里的那份。
+    if std::env::var_os("KUBECONFIG").is_none() {
+        assert_eq!(
+            find_kubeconfig(None, &env).as_deref(),
+            Some(Path::new("/etc/pawpulse/kubeconfig"))
+        );
+    }
+}
