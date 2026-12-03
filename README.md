@@ -1,5 +1,8 @@
 # PawPulse
 
+<img width="2876" height="1950" alt="image" src="https://github.com/user-attachments/assets/a9e4142a-f43a-4038-939e-7302201ddaa3" />
+
+
 [English](README.en.md) | 简体中文
 
 PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，单个静态二进制）。可以直接装在节点上由 systemd 管理，也可以用 DaemonSet 部署。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com) 和 [Pulsetic](https://pulsetic.com)。
