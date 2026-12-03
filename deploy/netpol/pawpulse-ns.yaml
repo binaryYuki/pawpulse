@@ -1,0 +1,42 @@
+# agent 自己 namespace 的 NetworkPolicy：拒绝全部入站，出站只放行必要目标。
+# 假设 CNI 支持 NetworkPolicy（k3s 自带 kube-router 实现）。
+# 注意：Pod 网段 / Service 网段 / apiserver 地址因集群而异，请按集群核对 ipBlock。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pawpulse-default
+  namespace: pawpulse
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []          # agent 没有监听端口，拒绝全部入站
+  egress:
+    # DNS（kube-dns / CoreDNS）
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # apiserver：k3s 默认 6443，托管集群多为 443。
+    # 必须改成本集群节点（apiserver）的 IP 段：到 kubernetes Service 的流量会被 DNAT 到节点 IP，
+    # 节点 IP 不在放行范围内时 agent 连不上 apiserver，既不探测也不发心跳。
+    # 下面的占位符是故意写成非法 CIDR 的，不改就无法 apply。
+    - to:
+        - ipBlock:
+            cidr: REPLACE_ME_NODE_CIDR
+      ports:
+        - { protocol: TCP, port: 6443 }
+        - { protocol: TCP, port: 443 }
+    # 集群内 Pod 网段（探测目标 Pod IP）。k3s 默认 10.42.0.0/16，请按集群修改。
+    - to:
+        - ipBlock:
+            cidr: 10.42.0.0/16
+    # Service 网段（ClusterIP 探测）。k3s 默认 10.43.0.0/16。
+    - to:
+        - ipBlock:
+            cidr: 10.43.0.0/16
+    # 出站 HTTPS：Better Stack / Pulsetic（公网）
+    - ports:
+        - { protocol: TCP, port: 443 }

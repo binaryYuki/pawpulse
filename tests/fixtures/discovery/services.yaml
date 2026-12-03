@@ -1,0 +1,36 @@
+# 普通 Service：Deployment 后端，命名 targetPort
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+  annotations: {note: x}
+spec:
+  clusterIP: 10.43.0.10
+  selector: {app: web}
+  ports:
+    - {name: http, port: 80, targetPort: http, protocol: TCP}
+    - {name: metrics, port: 9100, targetPort: 9100, protocol: TCP}
+---
+# headless：StatefulSet 后端
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None
+  selector: {app: db}
+  ports:
+    - {port: 5432, targetPort: 5432}
+---
+# 无 selector、无 EndpointSlice
+apiVersion: v1
+kind: Service
+metadata:
+  name: external
+  namespace: shop
+spec:
+  clusterIP: 10.43.0.30
+  ports:
+    - {port: 443}

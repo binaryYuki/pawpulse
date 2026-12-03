@@ -1,0 +1,31 @@
+# 示例 ConfigMap。真实内容由 `pawpulse discover` 生成，格式见 .agents/contracts.md §4。
+# 本文件不在 kustomization.yaml 的 resources 里，需要时手工拷成正式文件再启用。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pawpulse-targets
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+data:
+  targets.yaml: |
+    # Up/Down 默认由本节点就绪后端数决定（Pod 的 Ready 条件，即 kubelet 的 readiness 结果）：
+    #   至少 1 个就绪 = Up；持续为零超过 down_after（默认 90s）= Down。
+    # probe 可选，端口写 Pod 端口（targetPort）：
+    #   mode: on_failure（默认）只在就绪数为零时运行，结果写进失败原因，不参与判定；
+    #   mode: always            每个 interval 都运行并参与判定，同时产出延迟指标。
+    #                           用于 readinessProbe 写得太浅、想额外验证业务接口的服务。
+    # 后端 Pod 必须配 readinessProbe：没配的 Service，discover 拒绝生成，运行时报 Down。
+    targets:
+      # 配了 readinessProbe 的服务：出事时用 probe 说明原因
+      - service: example-ns/example-web
+        probe: { type: http, port: 8080, path: /healthz }
+        sinks: [betterstack, pulsetic]
+      # 除了就绪数，还要持续验证端口可达
+      - service: example-ns/example-db
+        probe: { type: tcp, port: 5432, mode: always, interval: 30s, timeout: 5s }
+        down_after: 2m
+        sinks: [betterstack]
+      # 只看就绪后端数
+      - service: example-ns/example-worker
+        sinks: [betterstack]

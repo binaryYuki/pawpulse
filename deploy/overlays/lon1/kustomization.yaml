@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+# 镜像地址由仓库变量 IMAGE_REPOSITORY 决定；newName 是占位，上线时替换，
+# newTag 固定为发布版本号（不得使用 latest）。
+images:
+  - name: pawpulse
+    newName: registry.example.invalid/pawpulse
+    newTag: 0.1.0
+# 各集群唯一差异：CLUSTER（env 按 name 合并，不依赖下标）
+patches:
+  - target:
+      kind: DaemonSet
+      name: pawpulse
+    patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: pawpulse
+      spec:
+        template:
+          spec:
+            containers:
+              - name: pawpulse
+                env:
+                  - name: CLUSTER
+                    value: lon1

@@ -1,0 +1,17 @@
+# 构建上下文只需要 Cargo 清单和源码
+target/
+.git/
+.github/
+.agents/
+deploy/
+tests/
+*.md
+.DS_Store
+*.swp
+/targets.yaml
+/heartbeats.yaml
+**/*.secret.yaml
+.env*
+**/*.pem
+**/*.key
+.claude/

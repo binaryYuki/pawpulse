@@ -1,0 +1,107 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-6d5f7c9b8-aaaaa
+  namespace: shop
+  annotations: {x: y}
+  managedFields:
+    - {manager: kubectl, operation: Update, apiVersion: v1}
+  ownerReferences:
+    - {apiVersion: apps/v1, kind: ReplicaSet, name: web-6d5f7c9b8, uid: u1, controller: true}
+spec:
+  nodeName: a
+  hostname: ignored
+  containers:
+    - name: app
+      image: example/web:1
+      env: [{name: FOO, value: bar}]
+      ports:
+        - {name: http, containerPort: 8080}
+      readinessProbe:
+        httpGet: {path: /healthz, port: http}
+        periodSeconds: 5
+status:
+  podIP: 10.42.0.5
+  conditions:
+    - {type: Ready, status: "True"}
+  containerStatuses:
+    - {name: app, image: example/web:1, imageID: sha, ready: true, restartCount: 0}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-6d5f7c9b8-bbbbb
+  namespace: shop
+  ownerReferences:
+    - {apiVersion: apps/v1, kind: ReplicaSet, name: web-6d5f7c9b8, uid: u1}
+spec:
+  nodeName: b
+  containers:
+    - name: app
+      image: example/web:1
+      ports:
+        - {name: http, containerPort: 8080}
+      readinessProbe:
+        httpGet: {path: /healthz, port: http}
+status:
+  podIP: 10.42.1.7
+  conditions:
+    - {type: Ready, status: "False"}
+  containerStatuses:
+    - {name: app, image: example/web:1, imageID: sha, ready: false, restartCount: 1}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-0
+  namespace: shop
+  ownerReferences:
+    - {apiVersion: apps/v1, kind: StatefulSet, name: db, uid: u2}
+spec:
+  nodeName: a
+  containers:
+    - name: pg
+      image: example/pg:1
+      ports: [{containerPort: 5432}]
+status:
+  podIP: 10.42.0.20
+  conditions:
+    - {type: Ready, status: "True"}
+  containerStatuses:
+    - {name: pg, image: i, imageID: s, ready: true, restartCount: 0}
+---
+# 两个容器：restarts 求和 = 3，其中一个曾 OOMKilled
+apiVersion: v1
+kind: Pod
+metadata:
+  name: db-1
+  namespace: shop
+  ownerReferences:
+    - {apiVersion: apps/v1, kind: StatefulSet, name: db, uid: u2}
+spec:
+  nodeName: a
+  containers:
+    - name: pg
+      image: example/pg:1
+      ports: [{containerPort: 5432}]
+    - name: sidecar
+      image: example/sc:1
+status:
+  podIP: 10.42.0.21
+  conditions:
+    - {type: Ready, status: "True"}
+  containerStatuses:
+    - name: pg
+      image: i
+      imageID: s
+      ready: true
+      restartCount: 2
+      lastState:
+        terminated: {exitCode: 137, reason: OOMKilled}
+    - name: sidecar
+      image: i
+      imageID: s
+      ready: true
+      restartCount: 1
+      lastState:
+        terminated: {exitCode: 1, reason: Error}

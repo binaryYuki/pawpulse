@@ -1,0 +1,6 @@
+/target
+*.swp
+.DS_Store
+/targets.yaml
+/heartbeats.yaml
+*.secret.yaml

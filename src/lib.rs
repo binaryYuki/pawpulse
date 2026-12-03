@@ -1,0 +1,10 @@
+//! PawPulse：集群内服务探测与心跳 agent。
+
+pub mod cli;
+pub mod collect;
+pub mod config;
+pub mod discovery;
+pub mod model;
+pub mod runtime;
+pub mod sink;
+pub mod state;

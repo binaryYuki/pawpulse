@@ -1,0 +1,47 @@
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: web-abcde
+  namespace: shop
+  labels: {kubernetes.io/service-name: web}
+addressType: IPv4
+ports:
+  - {name: http, port: 8080, protocol: TCP}
+endpoints:
+  - addresses: ["10.42.0.5"]
+    conditions: {ready: true}
+    targetRef: {kind: Pod, name: web-6d5f7c9b8-aaaaa, namespace: shop}
+  - addresses: ["10.42.1.7"]
+    conditions: {ready: false}
+    targetRef: {kind: Pod, name: web-6d5f7c9b8-bbbbb, namespace: shop}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: db-fghij
+  namespace: shop
+  labels: {kubernetes.io/service-name: db}
+addressType: IPv4
+endpoints:
+  - addresses: ["10.42.0.20"]
+    conditions: {ready: true}
+    targetRef: {kind: Pod, name: db-0, namespace: shop}
+  - addresses: ["10.42.0.21"]
+    conditions: {ready: true}
+    targetRef: {kind: Pod, name: db-1}
+  # 非 Pod 的 targetRef 与无 targetRef 的 endpoint 必须被忽略
+  - addresses: ["10.42.9.9"]
+    targetRef: {kind: Node, name: a}
+  - addresses: ["10.42.9.10"]
+---
+# 属于别的 namespace 的同名 Service，不得串线
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: web-other
+  namespace: other
+  labels: {kubernetes.io/service-name: web}
+addressType: IPv4
+endpoints:
+  - addresses: ["10.42.5.5"]
+    targetRef: {kind: Pod, name: web-6d5f7c9b8-aaaaa, namespace: other}

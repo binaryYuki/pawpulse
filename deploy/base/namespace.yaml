@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+    # agent 以非 root、只读根文件系统、无特权运行，满足 restricted 级别
+    pod-security.kubernetes.io/enforce: restricted

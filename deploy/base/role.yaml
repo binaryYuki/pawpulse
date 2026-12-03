@@ -1,0 +1,31 @@
+# 命名空间内 Role：只允许读取自己的 targets ConfigMap（decisions D3）。
+# 程序 list/watch 时带 fieldSelector metadata.name=pawpulse-targets，apiserver 把它当作
+# 资源名参与授权，所以 resourceNames 限定下请求能通过；不带该 selector 的 list 会被拒绝。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["pawpulse-targets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pawpulse
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse
+    namespace: pawpulse

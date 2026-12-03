@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # release 工作流复用本工作流作为发布门禁
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt / clippy / test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.1"
+          components: rustfmt, clippy
+      # aws-lc-sys 需要 cmake 和 C 编译器（ubuntu runner 已自带 gcc/cmake，这里显式确认）
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  manifests:
+    name: kustomize 渲染与静态检查
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 渲染两个 overlay
+        run: |
+          set -euo pipefail
+          for c in cluster1 lon1; do
+            kubectl kustomize "deploy/overlays/$c" > "/tmp/$c.yaml"
+          done
+          grep -q 'value: lon1' /tmp/lon1.yaml
+      - name: 禁止 latest tag 和真实心跳 token
+        run: |
+          set -euo pipefail
+          if grep -rn ':late[s]t' deploy/ Dockerfile .github/; then exit 1; fi
+          if grep -rniE 'heartbeat/[A-Za-z0-9]{8,}' deploy/; then exit 1; fi

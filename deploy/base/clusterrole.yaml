@@ -1,0 +1,34 @@
+# 集群级只读权限（decisions D3 / design §6）。
+# 不含 secrets、nodes/proxy、通配符。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: ["services", "pods"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list", "watch"]
+  # T11（kubelet Summary API）落地时再加：
+  # - apiGroups: [""]
+  #   resources: ["nodes/stats"]
+  #   verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pawpulse
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse
+    namespace: pawpulse

@@ -1,0 +1,39 @@
+# 准入策略：没配 readinessProbe 的工作负载在提交时就被 apiserver 发现。
+# 需要 Kubernetes 1.30+（ValidatingAdmissionPolicy GA）。不在任何 kustomization 的 resources 里，
+# 由人决定何时启用，见 README.md。
+#
+# 规则与 PawPulse 运行时一致：Pod 模板里至少一个容器配了 readinessProbe。
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pawpulse-require-readiness-probe
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+  validations:
+    - expression: "object.spec.template.spec.containers.exists(c, has(c.readinessProbe))"
+      messageExpression: >-
+        object.kind + " " + object.metadata.namespace + "/" + object.metadata.name +
+        " 没有配置 readinessProbe：Pod 模板里至少一个容器必须配置"
+      reason: Invalid
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pawpulse-require-readiness-probe
+spec:
+  policyName: pawpulse-require-readiness-probe
+  # 先只警告和记审计日志，不拦截。确认存量工作负载都合规后，改成 [Deny] 才是真正的强制。
+  validationActions: [Warn, Audit]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        # 不受约束的 namespace。按集群实际情况增减（例如 flux-system、cilium 所在的 namespace）。
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, pawpulse]

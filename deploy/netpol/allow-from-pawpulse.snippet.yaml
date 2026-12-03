@@ -1,0 +1,25 @@
+# 片段：追加到 `cap`、`safeline` 等目标 namespace 里"现有"NetworkPolicy 的
+# spec.ingress 列表中（不是新建策略；新建一条只含此规则的策略也可，因为多条
+# 策略的 ingress 规则是并集）。
+# 如果该 namespace 没有任何限制入站的 NetworkPolicy，则无需处理。
+#
+# 方式 A：并入现有策略的 spec.ingress：
+#   - from:
+#       - namespaceSelector:
+#           matchLabels:
+#             kubernetes.io/metadata.name: pawpulse
+#
+# 方式 B：单独的策略（把 <目标namespace> 换成 cap / safeline）：
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-pawpulse
+  namespace: REPLACE_ME_TARGET_NAMESPACE
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: pawpulse

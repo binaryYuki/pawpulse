@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: pawpulse
+  namespace: pawpulse
+  labels:
+    app.kubernetes.io/name: pawpulse
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pawpulse
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pawpulse
+    spec:
+      serviceAccountName: pawpulse
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 10
+      # 不使用 hostNetwork / hostPID；探测走 Pod IP，宿主指标通过 /proc 采集（T10）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret 卷默认属主 root:root；没有 fsGroup 时 0440 的文件对 uid 65532 不可读，
+        # 程序会静默地不发任何心跳（R1 阻塞项）。
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # 单节点 k3s 的 control-plane 节点带污点，需要容忍才能调度
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: pawpulse
+          # 镜像 tag 由各集群 overlay 固定（kustomize images），此处仅为占位名
+          image: pawpulse
+          args: ["run"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: NODE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # 每集群不同，由 overlay 的 patch 覆盖
+            - name: CLUSTER
+              value: REPLACE_ME
+            - name: HEARTBEATS_FILE
+              value: /etc/pawpulse/secret/heartbeats.yaml
+            - name: LOG_FORMAT
+              value: json
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: heartbeats
+              mountPath: /etc/pawpulse/secret
+              readOnly: true
+      volumes:
+        - name: heartbeats
+          secret:
+            secretName: pawpulse-heartbeats
+            defaultMode: 0440

@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - clusterrole.yaml
+  - role.yaml
+  - daemonset.yaml
+# targets ConfigMap 和心跳 Secret 由各集群单独提供（见 targets.example.yaml、
+# secret.example.yaml），不放进 base，避免占位符被误部署。
