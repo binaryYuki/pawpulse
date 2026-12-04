@@ -45,20 +45,25 @@ impl Drop for TempDir {
 // tunnel 的纯函数
 // ---------------------------------------------------------------------------
 
-const TOKEN: &str = "eyJhIjoiMDEyMzQ1Njc4OWFiY2RlZiIsInQiOiJhYmNkZWYiLCJzIjoiWldGemVRPT0ifQ==";
+/// 形似 Cloudflare tunnel token 的假值。运行时拼出来，免得源码里出现一整串像密钥的字面量。
+fn fake_token() -> String {
+    format!("eyJ{}", "Abc123".repeat(12))
+}
 
 #[test]
 fn token_accepts_bare_value_or_whole_install_command() {
-    assert_eq!(normalize_token(TOKEN).unwrap(), TOKEN);
+    let token = fake_token();
+    let token = token.as_str();
+    assert_eq!(normalize_token(token).unwrap(), token);
     assert_eq!(
-        normalize_token(&format!("  sudo cloudflared service install {TOKEN}\n")).unwrap(),
-        TOKEN
+        normalize_token(&format!("  sudo cloudflared service install {token}\n")).unwrap(),
+        token
     );
     assert!(normalize_token("").is_err());
     assert!(normalize_token("short").is_err());
     // 值会原样写进 systemd 的环境文件，不能带引号、换行之外的怪字符。
-    assert!(normalize_token(&format!("{TOKEN}\"; rm -rf /")).is_err());
-    assert!(normalize_token(&format!("{TOKEN}$(id)")).is_err());
+    assert!(normalize_token(&format!("{token}\"; rm -rf /")).is_err());
+    assert!(normalize_token(&format!("{token}$(id)")).is_err());
 }
 
 #[test]
@@ -82,8 +87,9 @@ fn hostname_is_normalized_and_validated() {
 #[test]
 fn tunnel_env_round_trips_without_exposing_token_in_config() {
     let listen = "127.0.0.1:7781".parse().unwrap();
-    let text = render_tunnel_env(Mode::Token, Some(TOKEN), Some("p.example.com"), listen);
-    assert!(text.contains(&format!("TUNNEL_TOKEN={TOKEN}\n")));
+    let token = fake_token();
+    let text = render_tunnel_env(Mode::Token, Some(&token), Some("p.example.com"), listen);
+    assert!(text.contains(&format!("TUNNEL_TOKEN={token}\n")));
     let config = parse_tunnel_config(&text).unwrap();
     assert_eq!(config.mode, Mode::Token);
     assert_eq!(config.hostname.as_deref(), Some("p.example.com"));
