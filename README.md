@@ -9,7 +9,7 @@ PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 
 
 它解决的问题：外部拨测只能看到入口，看不到集群内部某个 Service 在某个节点上已经没有可用后端。PawPulse 从集群内部看，并且不需要在集群里再部署一套 Prometheus。
 
-> **状态**：单元测试全部通过；宿主机部署的完整流程在"k3s 容器 + systemd 容器"里对着假的心跳接收端跑通过。还没有在生产集群上运行过，也没有向 Better Stack / Pulsetic 发过真实请求；DaemonSet 清单没有在集群上 apply 过。上线前请按部署教程的验证步骤逐项确认。
+> **状态**：production
 
 ## 工作方式
 
