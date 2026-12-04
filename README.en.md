@@ -12,12 +12,12 @@ The problem it solves: external uptime checks only see your ingress. They can't 
 
 ```
 pawpulse discover                        pawpulse run (one per node)
-┌──────────────────────────┐          ┌─────────────────────────────────────┐
-│ reads Services            │          │ watches Service / EndpointSlice / Pod│
-│ you tick what to monitor  │  ──────▶ │ every 15s: count ready local backends│
-│ writes a targets ConfigMap│  gitops  │ Up → heartbeat   Down → /fail+reason │
-└──────────────────────────┘          │ metrics → Better Stack               │
-                                      └─────────────────────────────────────┘
+┌────────────────────────────┐          ┌───────────────────────────────────────┐
+│ reads Services             │          │ watches Service / EndpointSlice / Pod │
+│ you tick what to monitor   │  ──────▶ │ every 15s: count ready local backends │
+│ writes a targets ConfigMap │  gitops  │ Up → heartbeat   Down → /fail+reason  │
+└────────────────────────────┘          │ metrics → Better Stack                │
+                                        └───────────────────────────────────────┘
 ```
 
 1. **Discover**: run `pawpulse discover`. It lists Services using a kubeconfig, you tick the ones to monitor, and it writes a targets file. It only reads the cluster and only writes a local file.
