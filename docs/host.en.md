@@ -93,7 +93,7 @@ Space to tick, Enter to confirm. The daemon checks this file every 10 seconds, s
 - You can edit the file by hand (`probe`, `down_after`, `sinks`); see the [README](../README.en.md#configuration). Existing entries are kept as-is when you rerun `discover`.
 - Several nodes can share one targets file: each node only evaluates what runs on it. Generate it on one node and copy it to the others.
 
-With the read-only kubeconfig, `discover` can use it too: `sudo KUBECONFIG=/etc/pawpulse/kubeconfig pawpulse discover -o /etc/pawpulse/targets.yaml`.
+`discover` uses the daemon's kubeconfig by default (including a read-only one); pass `--kubeconfig <path>` to use another. Note that `-o` is the targets file to write, not a kubeconfig.
 
 ## 4. Create heartbeats and fill in the URLs
 
@@ -135,6 +135,8 @@ pawpulse service logs       # follows the log; Ctrl-C to leave
 The log should show one `启动探测 task` (evaluation task started) and one `健康状态变化 health=Up` (health changed) line per target, and the matching heartbeat in Better Stack / Pulsetic should go from Pending to Up within a minute.
 
 Run a failure drill. The two cases behave differently:
+
+If you would rather not SSH in for every config change, turn on the [web panel](panel.en.md) (`sudo pawpulse tunnel`).
 
 - **Pods exist but none is ready** (for example a dependency is down and the readinessProbe fails): after `down_after` (90 seconds by default) Better Stack receives `/fail` with a reason such as `timeout after 2s in 2.00s; ready 0/2; restarts 0`, and Pulsetic simply stops receiving heartbeats. Recovery is immediate once a Pod is ready again.
 - **The node no longer has any Pod of the Service** (scaled to zero, or rescheduled elsewhere): the agent stops evaluating it and stops sending heartbeats, so the alert comes from the heartbeat timing out. Do not set the heartbeat's grace period too long.

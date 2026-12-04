@@ -16,6 +16,15 @@ pub const ENV_FILE: &str = "/etc/pawpulse/pawpulse.env";
 pub const TARGETS_FILE: &str = "/etc/pawpulse/targets.yaml";
 pub const HEARTBEATS_FILE: &str = "/etc/pawpulse/heartbeats.yaml";
 
+/// 管理面板（`pawpulse panel`）和把它反代到公网的 cloudflared，各一个单元。
+pub const PANEL_UNIT: &str = "pawpulse-panel.service";
+pub const TUNNEL_UNIT: &str = "pawpulse-tunnel.service";
+/// tunnel 的配置（含 Cloudflare 的 tunnel token），两个单元共用的 `EnvironmentFile`。
+pub const TUNNEL_ENV_FILE: &str = "/etc/pawpulse/tunnel.env";
+/// 待使用的一次性登录 token 的哈希和过期时间。
+pub const LOGIN_TOKEN_FILE: &str = "/etc/pawpulse/panel-login";
+pub const PANEL_LISTEN: &str = "127.0.0.1:7781";
+
 /// 常见发行版放管理员 kubeconfig 的位置，`service install` 按顺序找第一个存在的。
 pub const KUBECONFIG_CANDIDATES: &[&str] = &[
     "/etc/pawpulse/kubeconfig",
@@ -126,8 +135,14 @@ pub async fn kube_client(kubeconfig: Option<&Path>) -> anyhow::Result<kube::Clie
         .map(PathBuf::from);
     let config = match kubeconfig.or(from_env.as_deref()) {
         Some(path) => {
-            let file = kube::config::Kubeconfig::read_from(path)
-                .with_context(|| format!("读取 kubeconfig {} 失败", path.display()))?;
+            // kube 的错误会把路径和底层原因各重复一遍，这里只取最底层的原因。
+            let file = kube::config::Kubeconfig::read_from(path).map_err(|e| {
+                let mut cause: &dyn std::error::Error = &e;
+                while let Some(source) = cause.source() {
+                    cause = source;
+                }
+                anyhow::anyhow!("读取 kubeconfig {} 失败：{cause}", path.display())
+            })?;
             kube::Config::from_custom_kubeconfig(file, &kube::config::KubeConfigOptions::default())
                 .await
                 .with_context(|| format!("kubeconfig {} 无效", path.display()))?

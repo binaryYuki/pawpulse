@@ -1,5 +1,9 @@
 # 构建上下文只需要 Cargo 清单和源码
 target/
+# 前端只需要构建产物 web/dist
+web/node_modules/
+web/src/
+web/mock/
 .git/
 .github/
 .agents/

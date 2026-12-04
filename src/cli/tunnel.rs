@@ -1,0 +1,867 @@
+//! `pawpulse tunnel`：用 Cloudflare Tunnel 把管理面板（`pawpulse panel`）临时或长期暴露到公网。
+//!
+//! 两个 systemd 单元，都和监控守护进程分开，不影响它的加固：
+//! - [`PANEL_UNIT`]：面板，只监听回环地址；
+//! - [`TUNNEL_UNIT`]：cloudflared，把公网域名反代到面板。
+//!
+//! 两种模式：
+//! - `token`：在 Cloudflare Zero Trust 后台建好 tunnel，把 token 交给这里，域名固定；
+//! - `quick`：不需要账号，cloudflared 临时分配一个 `*.trycloudflare.com` 地址，每次启动都变。
+//!
+//! 生成内容和输入校验是纯函数，落盘、下载和 systemctl 在 [`run`] 里。
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use clap::{Args, Subcommand};
+
+use crate::cli::service::{
+    self, DaemonStatus, install_binary, privileged, require_systemd, set_mode, systemctl,
+    unit_status, write_file,
+};
+use crate::cli::style;
+use crate::host::{
+    self, BIN_PATH, CONFIG_DIR, LOGIN_TOKEN_FILE, PANEL_LISTEN, PANEL_UNIT, TUNNEL_ENV_FILE,
+    TUNNEL_UNIT,
+};
+use crate::panel::auth;
+
+const CLOUDFLARED_INSTALL_PATH: &str = "/usr/local/bin/cloudflared";
+const CLOUDFLARED_SEARCH: &[&str] = &[
+    "/usr/local/bin/cloudflared",
+    "/usr/bin/cloudflared",
+    "/opt/homebrew/bin/cloudflared",
+];
+const CLOUDFLARED_RELEASES: &str =
+    "https://github.com/cloudflare/cloudflared/releases/latest/download";
+
+#[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct TunnelArgs {
+    #[command(subcommand)]
+    pub action: Option<TunnelAction>,
+    #[command(flatten)]
+    pub setup: SetupArgs,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TunnelAction {
+    /// 重新打开已配置好的 tunnel 和面板，并给出新的登录链接
+    On,
+    /// 关闭 tunnel 和面板（面板立即从公网消失；配置保留，可以再 on）
+    Off {
+        /// 同时删除 tunnel 配置（含 Cloudflare token）和两个 systemd 单元
+        #[arg(long)]
+        purge: bool,
+    },
+    /// 查看模式、公网地址和两个单元的状态
+    Status,
+    /// 生成一个新的一次性登录链接（10 分钟内有效，只能用一次）
+    Token,
+    /// 查看 cloudflared 的日志
+    Logs {
+        #[arg(long, short = 'n', default_value_t = 100)]
+        lines: u32,
+        #[arg(long)]
+        no_follow: bool,
+    },
+}
+
+/// 不带子命令时进入配置向导；给了 `--quick` 或 `--token-file` 就不再提问。
+#[derive(Debug, Clone, Args)]
+pub struct SetupArgs {
+    /// 用临时地址（*.trycloudflare.com），不需要 Cloudflare 账号
+    #[arg(long, conflicts_with_all = ["token_file", "hostname"])]
+    pub quick: bool,
+    /// 从文件读取 Cloudflare tunnel token（配合 --hostname，用于脚本）
+    #[arg(long, requires = "hostname")]
+    pub token_file: Option<PathBuf>,
+    /// 在 Cloudflare 后台给这个 tunnel 配的公网域名，例如 pawpulse.example.com
+    #[arg(long)]
+    pub hostname: Option<String>,
+    /// 面板监听的本机地址
+    #[arg(long, default_value = PANEL_LISTEN)]
+    pub listen: SocketAddr,
+    /// cloudflared 的路径。缺省在常见位置和 PATH 里找，找不到就询问是否下载
+    #[arg(long)]
+    pub cloudflared: Option<PathBuf>,
+    /// 需要下载 cloudflared 时不询问，直接下载
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Token,
+    Quick,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::Quick => "quick",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯函数：校验与生成
+// ---------------------------------------------------------------------------
+
+/// 整理用户粘贴的 tunnel token。后台给的是一整条命令
+/// （`cloudflared service install eyJ...`），直接粘过来也认：取最后一段。
+pub fn normalize_token(input: &str) -> Result<String, String> {
+    let token = input.split_whitespace().next_back().unwrap_or_default();
+    let valid_chars = token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+    if token.len() < 40 || !valid_chars {
+        return Err(
+            "这不像 Cloudflare 的 tunnel token：它是一长串以 eyJ 开头的字符，在 Zero Trust 后台创建 tunnel 时给出".into(),
+        );
+    }
+    Ok(token.to_owned())
+}
+
+/// 整理公网域名：去掉协议、路径和首尾空白，转小写。
+pub fn normalize_hostname(input: &str) -> Result<String, String> {
+    let host = input.trim();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host);
+    let host = host
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if host.len() > 253 || !host.contains('.') || !host.split('.').all(label_ok) {
+        return Err(format!(
+            "`{}` 不是有效的域名，应形如 pawpulse.example.com",
+            input.trim()
+        ));
+    }
+    Ok(host)
+}
+
+/// tunnel 的环境文件。`TUNNEL_TOKEN` 是 cloudflared 自己认的变量名，其余只给本程序看。
+pub fn render_tunnel_env(
+    mode: Mode,
+    token: Option<&str>,
+    hostname: Option<&str>,
+    listen: SocketAddr,
+) -> String {
+    let mut text = format!(
+        "# 由 `pawpulse tunnel` 生成，重新配置会覆盖。里面有 Cloudflare 的 tunnel token，权限保持 0600。\n\
+         PAWPULSE_TUNNEL_MODE={}\n\
+         PAWPULSE_PANEL_LISTEN={listen}\n",
+        mode.as_str()
+    );
+    if let Some(h) = hostname {
+        text.push_str(&format!("PAWPULSE_TUNNEL_HOSTNAME={h}\n"));
+    }
+    if let Some(t) = token {
+        text.push_str(&format!("TUNNEL_TOKEN={t}\n"));
+    }
+    text
+}
+
+/// 面板的单元。它要写 /etc/pawpulse、调用 systemctl，所以保留 root 的 capability，
+/// 但文件系统除了配置目录都是只读的。
+pub fn render_panel_unit(bin: &str, env_file: &str, config_dir: &str) -> String {
+    format!(
+        "# 由 `pawpulse tunnel` 生成，重新配置会覆盖。\n\
+[Unit]\n\
+Description=PawPulse management panel (loopback only)\n\
+Documentation=https://github.com/binaryYuki/pawpulse\n\
+After=network-online.target\n\
+\n\
+[Service]\n\
+Type=simple\n\
+EnvironmentFile={env_file}\n\
+ExecStart={bin} panel\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+MemoryMax=256M\n\
+\n\
+NoNewPrivileges=true\n\
+ProtectSystem=strict\n\
+ReadWritePaths={config_dir}\n\
+# read-only 而不是 true：kubeconfig 可能就放在 /root 下，要和守护进程看到同样的文件\n\
+ProtectHome=read-only\n\
+PrivateTmp=true\n\
+PrivateDevices=true\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+ProtectClock=true\n\
+ProtectHostname=true\n\
+RestrictNamespaces=true\n\
+RestrictRealtime=true\n\
+RestrictSUIDSGID=true\n\
+LockPersonality=true\n\
+SystemCallArchitectures=native\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n"
+    )
+}
+
+/// cloudflared 的单元。它只需要出站网络，用临时的无特权用户运行；
+/// token 由 systemd 以 root 身份从环境文件读入后再降权，cloudflared 自己读不到那个文件。
+pub fn render_tunnel_unit(
+    cloudflared: &str,
+    env_file: &str,
+    mode: Mode,
+    listen: SocketAddr,
+) -> String {
+    let exec = match mode {
+        Mode::Token => format!("{cloudflared} tunnel --no-autoupdate run"),
+        Mode::Quick => format!("{cloudflared} tunnel --no-autoupdate --url http://{listen}"),
+    };
+    format!(
+        "# 由 `pawpulse tunnel` 生成，重新配置会覆盖。\n\
+[Unit]\n\
+Description=PawPulse panel tunnel (cloudflared, {mode})\n\
+Documentation=https://github.com/binaryYuki/pawpulse\n\
+Wants=network-online.target\n\
+# Wants 而不是 Requires：面板重启（例如升级）时不连带重启 cloudflared，临时地址不会因此改变\n\
+Wants={PANEL_UNIT}\n\
+After=network-online.target {PANEL_UNIT}\n\
+\n\
+[Service]\n\
+Type=simple\n\
+EnvironmentFile={env_file}\n\
+ExecStart={exec}\n\
+Restart=on-failure\n\
+RestartSec=5\n\
+\n\
+DynamicUser=true\n\
+NoNewPrivileges=true\n\
+CapabilityBoundingSet=\n\
+AmbientCapabilities=\n\
+ProtectSystem=strict\n\
+ProtectHome=true\n\
+PrivateTmp=true\n\
+PrivateDevices=true\n\
+ProtectKernelTunables=true\n\
+ProtectKernelModules=true\n\
+ProtectControlGroups=true\n\
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n\
+RestrictNamespaces=true\n\
+RestrictSUIDSGID=true\n\
+LockPersonality=true\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n",
+        mode = mode.as_str()
+    )
+}
+
+/// 从 cloudflared 的日志里找临时地址（取最后一个：重连后可能换新地址）。
+pub fn find_quick_url(log: &str) -> Option<String> {
+    const SUFFIX: &str = ".trycloudflare.com";
+    log.split(|c: char| c.is_whitespace() || c == '|')
+        .filter_map(|word| {
+            let start = word.find("https://")?;
+            let rest = &word[start..];
+            let end = rest.find(SUFFIX)? + SUFFIX.len();
+            let host = &rest["https://".len()..end];
+            let name = host.strip_suffix(SUFFIX)?;
+            let valid =
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            valid.then(|| rest[..end].to_owned())
+        })
+        .next_back()
+}
+
+/// 登录链接。token 放在 `#` 后面：片段不会发给服务器，也就不会进 Cloudflare 或任何代理的访问日志。
+pub fn login_url(base: &str, token: &str) -> String {
+    format!("{}/login#{token}", base.trim_end_matches('/'))
+}
+
+/// 官方发布页上对应当前架构的文件名。
+pub fn cloudflared_asset(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("cloudflared-linux-amd64"),
+        ("linux", "aarch64") => Some("cloudflared-linux-arm64"),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+
+/// 已落盘的 tunnel 配置（不含 token 本身）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelConfig {
+    pub mode: Mode,
+    pub hostname: Option<String>,
+    pub listen: String,
+}
+
+pub fn parse_tunnel_config(env_text: &str) -> Option<TunnelConfig> {
+    let vars = host::parse_env_file(env_text);
+    let mode = match vars.get("PAWPULSE_TUNNEL_MODE").map(String::as_str) {
+        Some("token") => Mode::Token,
+        Some("quick") => Mode::Quick,
+        _ => return None,
+    };
+    Some(TunnelConfig {
+        mode,
+        hostname: vars.get("PAWPULSE_TUNNEL_HOSTNAME").cloned(),
+        listen: vars
+            .get("PAWPULSE_PANEL_LISTEN")
+            .cloned()
+            .unwrap_or_else(|| PANEL_LISTEN.to_owned()),
+    })
+}
+
+fn load_config() -> Option<TunnelConfig> {
+    parse_tunnel_config(&std::fs::read_to_string(TUNNEL_ENV_FILE).ok()?)
+}
+
+/// 面板和命令行都要展示的 tunnel 概况。会执行 systemctl / journalctl，阻塞。
+#[derive(Debug, Clone)]
+pub struct TunnelInfo {
+    pub config: Option<TunnelConfig>,
+    pub tunnel: DaemonStatus,
+    pub panel: DaemonStatus,
+    /// 公网地址；临时模式下要等 cloudflared 分配，可能暂时没有。
+    pub url: Option<String>,
+}
+
+pub fn info() -> TunnelInfo {
+    let config = load_config();
+    let tunnel = unit_status(TUNNEL_UNIT);
+    let url = match &config {
+        Some(TunnelConfig {
+            mode: Mode::Token,
+            hostname: Some(h),
+            ..
+        }) => Some(format!("https://{h}")),
+        Some(TunnelConfig {
+            mode: Mode::Quick, ..
+        }) if matches!(tunnel, DaemonStatus::Active { .. }) => quick_url(),
+        _ => None,
+    };
+    TunnelInfo {
+        config,
+        tunnel,
+        panel: unit_status(PANEL_UNIT),
+        url,
+    }
+}
+
+/// 当前这次运行分配到的临时地址。按 systemd 的 InvocationID 取日志，避免读到上一次运行的旧地址。
+fn quick_url() -> Option<String> {
+    let id = Command::new("systemctl")
+        .args(["show", TUNNEL_UNIT, "-p", "InvocationID", "--value"])
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&id.stdout).trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let log = Command::new("journalctl")
+        .arg(format!("_SYSTEMD_INVOCATION_ID={id}"))
+        .args(["-o", "cat", "--no-pager"])
+        .output()
+        .ok()?;
+    find_quick_url(&String::from_utf8_lossy(&log.stdout))
+}
+
+fn status_text(status: &DaemonStatus) -> String {
+    match status {
+        DaemonStatus::Active { .. } => style::paint("运行中", style::GREEN),
+        DaemonStatus::Failed => style::paint("已失败", style::RED),
+        DaemonStatus::Inactive(state) => style::paint(&format!("未运行（{state}）"), style::DIM),
+        DaemonStatus::NotInstalled => style::paint("未配置", style::DIM),
+        DaemonStatus::Unsupported => style::paint("不支持（没有 systemd）", style::DIM),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cloudflared
+// ---------------------------------------------------------------------------
+
+fn find_cloudflared(explicit: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            bail!("--cloudflared 指定的 {} 不存在", p.display());
+        }
+        // 单元文件里要写绝对路径。
+        return Ok(Some(std::path::absolute(p)?));
+    }
+    let in_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join("cloudflared"));
+    Ok(CLOUDFLARED_SEARCH
+        .iter()
+        .map(PathBuf::from)
+        .chain(in_path)
+        .find(|p| p.is_file() && p.is_absolute()))
+}
+
+/// 从 Cloudflare 的官方发布页下载 cloudflared。发布页不提供校验和文件，
+/// 完整性靠的是到 github.com 的 TLS；下载完跑一次 `--version` 确认它是个能执行的 cloudflared。
+async fn download_cloudflared() -> anyhow::Result<PathBuf> {
+    let asset =
+        cloudflared_asset(std::env::consts::OS, std::env::consts::ARCH).with_context(|| {
+            format!(
+                "没有适用于 {}/{} 的 cloudflared 预编译包，请自行安装后用 --cloudflared 指定路径",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        })?;
+    let url = format!("{CLOUDFLARED_RELEASES}/{asset}");
+    style::step(&format!("下载 {url}"));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()
+        .context("初始化下载失败")?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("下载 cloudflared 失败（这台机器能访问 github.com 吗？）")?;
+    let bytes = response.bytes().await.context("下载 cloudflared 中断")?;
+    if bytes.len() < 1024 * 1024 {
+        bail!("下载到的文件只有 {} 字节，不像 cloudflared", bytes.len());
+    }
+
+    let dest = Path::new(CLOUDFLARED_INSTALL_PATH);
+    let tmp = dest.with_extension("pawpulse-tmp");
+    let what = format!("安装 {CLOUDFLARED_INSTALL_PATH}");
+    let _ = std::fs::remove_file(&tmp);
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        set_mode(&tmp, 0o755)
+    };
+    privileged(write(), &what)?;
+    let version = Command::new(&tmp).arg("--version").output();
+    let ok = version.as_ref().is_ok_and(|o| {
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("cloudflared")
+    });
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        bail!("下载到的文件无法作为 cloudflared 运行，已丢弃");
+    }
+    privileged(std::fs::rename(&tmp, dest), &what)?;
+    let version = version.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    style::ok(&format!(
+        "{CLOUDFLARED_INSTALL_PATH}（{}）",
+        version.unwrap_or_default()
+    ));
+    Ok(dest.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// 向导
+// ---------------------------------------------------------------------------
+
+struct Plan {
+    mode: Mode,
+    token: Option<String>,
+    hostname: Option<String>,
+}
+
+fn interactive() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn cancelled(e: inquire::InquireError) -> anyhow::Error {
+    anyhow::anyhow!("已取消（{e}）")
+}
+
+fn ask_plan(args: &SetupArgs) -> anyhow::Result<Plan> {
+    if args.quick {
+        return Ok(Plan {
+            mode: Mode::Quick,
+            token: None,
+            hostname: None,
+        });
+    }
+    if let Some(path) = &args.token_file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("读取 {} 失败", path.display()))?;
+        let hostname = args.hostname.as_deref().unwrap_or_default();
+        return Ok(Plan {
+            mode: Mode::Token,
+            token: Some(normalize_token(&text).map_err(|e| anyhow::anyhow!(e))?),
+            hostname: Some(normalize_hostname(hostname).map_err(|e| anyhow::anyhow!(e))?),
+        });
+    }
+    if !interactive() {
+        bail!(
+            "配置向导需要在终端里运行。脚本里请用 --quick，或 --token-file <文件> --hostname <域名>"
+        );
+    }
+
+    const WITH_ACCOUNT: &str =
+        "固定域名：用我的 Cloudflare 账号（需要在 Zero Trust 后台建 tunnel）";
+    const QUICK: &str = "临时地址：*.trycloudflare.com，不需要账号，每次打开地址都会变";
+    let choice = inquire::Select::new("怎么把面板放到公网？", vec![WITH_ACCOUNT, QUICK])
+        .prompt()
+        .map_err(cancelled)?;
+    if choice == QUICK {
+        return Ok(Plan {
+            mode: Mode::Quick,
+            token: None,
+            hostname: None,
+        });
+    }
+
+    eprintln!();
+    eprintln!("{}", style::bold("在 Cloudflare 后台准备 tunnel"));
+    eprintln!("  1. 打开 https://one.dash.cloudflare.com → Networks → Tunnels → Create a tunnel");
+    eprintln!(
+        "  2. 类型选 Cloudflared，起个名字，保存后页面上会给出一条安装命令，里面那串 eyJ… 就是 token"
+    );
+    eprintln!(
+        "  3. 在 Public Hostname 里加一条：域名自选，Service 填 HTTP、{}",
+        args.listen
+    );
+    style::hint(
+        "建议再给这个域名加一条 Cloudflare Access 策略（邮箱验证），登录 token 作为第二道。",
+    );
+    eprintln!();
+    let token = inquire::Password::new("粘贴 tunnel token（或整条安装命令）：")
+        .without_confirmation()
+        .with_display_mode(inquire::PasswordDisplayMode::Masked)
+        .with_validator(|input: &str| match normalize_token(input) {
+            Ok(_) => Ok(inquire::validator::Validation::Valid),
+            Err(e) => Ok(inquire::validator::Validation::Invalid(e.into())),
+        })
+        .prompt()
+        .map_err(cancelled)?;
+    let mut hostname = inquire::Text::new("上面第 3 步配的公网域名：")
+        .with_placeholder("pawpulse.example.com")
+        .with_validator(|input: &str| match normalize_hostname(input) {
+            Ok(_) => Ok(inquire::validator::Validation::Valid),
+            Err(e) => Ok(inquire::validator::Validation::Invalid(e.into())),
+        });
+    if let Some(h) = &args.hostname {
+        hostname = hostname.with_initial_value(h);
+    }
+    let hostname = hostname.prompt().map_err(cancelled)?;
+    Ok(Plan {
+        mode: Mode::Token,
+        token: Some(normalize_token(&token).map_err(|e| anyhow::anyhow!(e))?),
+        hostname: Some(normalize_hostname(&hostname).map_err(|e| anyhow::anyhow!(e))?),
+    })
+}
+
+async fn setup(args: SetupArgs) -> anyhow::Result<()> {
+    require_systemd()?;
+    if !args.listen.ip().is_loopback() {
+        bail!(
+            "面板只允许监听回环地址（给的是 {}）：对外的入口只有 tunnel",
+            args.listen
+        );
+    }
+    // 先确认有写权限，免得用户答完一串问题才发现要 sudo。
+    let dir = Path::new(CONFIG_DIR);
+    privileged(std::fs::create_dir_all(dir), &format!("创建 {CONFIG_DIR}"))?;
+    privileged(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join(".pawpulse-write-test"))
+            .and_then(|_| std::fs::remove_file(dir.join(".pawpulse-write-test"))),
+        &format!("写入 {CONFIG_DIR}"),
+    )?;
+
+    let plan = ask_plan(&args)?;
+
+    style::step("准备 cloudflared");
+    let cloudflared = match find_cloudflared(args.cloudflared.as_deref())? {
+        Some(p) => {
+            style::ok(&format!("使用 {}", p.display()));
+            p
+        }
+        None => {
+            let go = args.yes
+                || (interactive()
+                    && inquire::Confirm::new(
+                        "没有找到 cloudflared。从 Cloudflare 的官方发布页（github.com/cloudflare/cloudflared）下载吗？",
+                    )
+                    .with_default(true)
+                    .prompt()
+                    .map_err(cancelled)?);
+            if !go {
+                bail!(
+                    "需要 cloudflared。请自行安装后重试（或用 --cloudflared 指定路径，--yes 允许自动下载）"
+                );
+            }
+            download_cloudflared().await?
+        }
+    };
+
+    style::step("写入配置");
+    if install_binary()? {
+        style::ok(&format!("{BIN_PATH}（v{}）", env!("CARGO_PKG_VERSION")));
+    }
+    let env_text = render_tunnel_env(
+        plan.mode,
+        plan.token.as_deref(),
+        plan.hostname.as_deref(),
+        args.listen,
+    );
+    write_file(Path::new(TUNNEL_ENV_FILE), &env_text, 0o600)?;
+    style::ok(TUNNEL_ENV_FILE);
+    for (unit, text) in [
+        (
+            PANEL_UNIT,
+            render_panel_unit(BIN_PATH, TUNNEL_ENV_FILE, CONFIG_DIR),
+        ),
+        (
+            TUNNEL_UNIT,
+            render_tunnel_unit(
+                &cloudflared.display().to_string(),
+                TUNNEL_ENV_FILE,
+                plan.mode,
+                args.listen,
+            ),
+        ),
+    ] {
+        let path = format!("/etc/systemd/system/{unit}");
+        write_file(Path::new(&path), &text, 0o644)?;
+        style::ok(&path);
+    }
+    systemctl(&["daemon-reload"])?;
+
+    let config = TunnelConfig {
+        mode: plan.mode,
+        hostname: plan.hostname,
+        listen: args.listen.to_string(),
+    };
+    start(&config, true)
+}
+
+/// 启动两个单元并给出登录链接。`restart`：重新配置后要换上新的单元内容。
+fn start(config: &TunnelConfig, restart: bool) -> anyhow::Result<()> {
+    style::step("启动面板和 tunnel");
+    let verb = if restart { "restart" } else { "start" };
+    systemctl(&[verb, PANEL_UNIT])?;
+    systemctl(&[verb, TUNNEL_UNIT])?;
+    match config.mode {
+        // 固定域名是长期入口，开机自启；临时地址每次都变，重启后自动打开没有意义。
+        Mode::Token => systemctl(&["enable", PANEL_UNIT, TUNNEL_UNIT])?,
+        Mode::Quick => {
+            let _ = service::systemctl_captured(&["disable", PANEL_UNIT, TUNNEL_UNIT]);
+        }
+    }
+    if !wait_for(Duration::from_secs(10), || {
+        config.listen.parse::<SocketAddr>().ok().and_then(|addr| {
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()
+        })
+    }) {
+        bail!(
+            "面板没有在 {} 上起来，请查看：journalctl -u {PANEL_UNIT} -n 50",
+            config.listen
+        );
+    }
+    style::ok(&format!("面板已在 {} 监听（仅本机）", config.listen));
+
+    let base = match config.mode {
+        Mode::Token => config.hostname.as_ref().map(|h| format!("https://{h}")),
+        Mode::Quick => {
+            eprintln!("  等待 Cloudflare 分配临时地址…");
+            let mut found = None;
+            wait_for(Duration::from_secs(45), || {
+                found = quick_url();
+                found.is_some().then_some(())
+            });
+            found
+        }
+    };
+    let Some(base) = base else {
+        bail!(
+            "cloudflared 没有拿到公网地址，请查看：pawpulse tunnel logs。\n\
+             地址出来后用 `sudo pawpulse tunnel token` 生成登录链接。"
+        );
+    };
+    style::ok(&format!("公网地址 {base}"));
+    print_login(&base, &config.listen)
+}
+
+fn wait_for<T>(timeout: Duration, mut probe: impl FnMut() -> Option<T>) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if probe().is_some() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn print_login(base: &str, listen: &str) -> anyhow::Result<()> {
+    let token = auth::issue_login_token(Path::new(LOGIN_TOKEN_FILE))?;
+    eprintln!();
+    eprintln!(
+        "{}",
+        style::bold("一次性登录链接（10 分钟内有效，只能用一次，不会再显示）")
+    );
+    // 链接本身走 stdout，方便脚本取用；其余说明走 stderr。
+    println!("{}", login_url(base, &token));
+    eprintln!();
+    if !base.starts_with("http://") {
+        style::hint(&format!(
+            "不想走公网时也可以用 SSH 转发：ssh -L 7781:{listen} <服务器>，然后打开 {}",
+            login_url("http://127.0.0.1:7781", &token)
+        ));
+    }
+    if base.ends_with(".trycloudflare.com") {
+        style::hint("临时地址刚分配，DNS 可能要等几十秒才能解析；打不开就稍等再刷新。");
+    }
+    style::hint("配置完成后用 `sudo pawpulse tunnel off` 关闭，或在面板的 Tunnel 页面里关闭。");
+    Ok(())
+}
+
+fn require_config() -> anyhow::Result<TunnelConfig> {
+    load_config().with_context(|| {
+        format!("还没有配置 tunnel（或读不了 {TUNNEL_ENV_FILE}，需要 sudo）。先运行 sudo pawpulse tunnel")
+    })
+}
+
+fn token() -> anyhow::Result<()> {
+    let info = info();
+    let listen = info
+        .config
+        .as_ref()
+        .map_or(PANEL_LISTEN, |c| c.listen.as_str())
+        .to_owned();
+    match info.url {
+        Some(base) => print_login(&base, &listen),
+        // 没有 tunnel（或还没拿到地址）时给本机链接：面板也可以只经 SSH 转发使用。
+        None => {
+            if info.config.is_some() {
+                style::warn(&format!(
+                    "tunnel 当前没有公网地址（{}），下面是本机链接",
+                    status_text(&info.tunnel)
+                ));
+            }
+            print_login(&format!("http://{listen}"), &listen)
+        }
+    }
+}
+
+/// 停掉两个单元。`quiet`：供卸载流程调用，本来就没装时不出声。
+pub fn stop(quiet: bool) -> anyhow::Result<()> {
+    let installed = [TUNNEL_UNIT, PANEL_UNIT].iter().any(|u| {
+        !matches!(
+            unit_status(u),
+            DaemonStatus::NotInstalled | DaemonStatus::Unsupported
+        )
+    });
+    if installed {
+        // 先停 tunnel：公网入口先消失，再停面板。
+        let _ = service::systemctl_captured(&["disable", "--now", TUNNEL_UNIT]);
+        let _ = service::systemctl_captured(&["disable", "--now", PANEL_UNIT]);
+        for unit in [TUNNEL_UNIT, PANEL_UNIT] {
+            if matches!(unit_status(unit), DaemonStatus::Active { .. }) {
+                bail!("{unit} 没能停下来，请执行 sudo systemctl stop {unit} 并查看日志");
+            }
+        }
+    }
+    // 没用掉的登录链接一并作废。
+    auth::revoke_login_token(Path::new(LOGIN_TOKEN_FILE))?;
+    if installed {
+        style::ok("tunnel 和面板已关闭，公网入口已消失");
+    } else if !quiet {
+        style::ok("tunnel 本来就没有配置");
+    }
+    Ok(())
+}
+
+/// 删除两个单元文件（先停）。`purge_config` 连 tunnel 配置一起删。
+pub fn remove(purge_config: bool, quiet: bool) -> anyhow::Result<()> {
+    stop(quiet)?;
+    let mut removed = false;
+    for unit in [TUNNEL_UNIT, PANEL_UNIT] {
+        let path = format!("/etc/systemd/system/{unit}");
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => privileged(Err(e), &format!("删除 {path}"))?,
+        }
+    }
+    if removed {
+        systemctl(&["daemon-reload"])?;
+    }
+    if purge_config {
+        match std::fs::remove_file(TUNNEL_ENV_FILE) {
+            Ok(()) => style::ok(&format!("已删除 {TUNNEL_ENV_FILE}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => privileged(Err(e), &format!("删除 {TUNNEL_ENV_FILE}"))?,
+        }
+    }
+    Ok(())
+}
+
+fn status() -> anyhow::Result<()> {
+    let info = info();
+    let Some(config) = &info.config else {
+        eprintln!("还没有配置 tunnel。运行 sudo pawpulse tunnel 开始。");
+        return Ok(());
+    };
+    let mode = match config.mode {
+        Mode::Token => "固定域名（Cloudflare 账号）",
+        Mode::Quick => "临时地址（trycloudflare.com）",
+    };
+    eprintln!("  模式     {mode}");
+    eprintln!("  tunnel   {}", status_text(&info.tunnel));
+    eprintln!("  面板     {}  {}", status_text(&info.panel), config.listen);
+    eprintln!("  公网地址 {}", info.url.as_deref().unwrap_or("（暂无）"));
+    Ok(())
+}
+
+pub async fn run(args: TunnelArgs) -> anyhow::Result<()> {
+    match args.action {
+        None => setup(args.setup).await,
+        Some(TunnelAction::On) => {
+            require_systemd()?;
+            start(&require_config()?, false)
+        }
+        Some(TunnelAction::Off { purge }) => {
+            require_systemd()?;
+            if purge {
+                remove(true, false)
+            } else {
+                stop(false)
+            }
+        }
+        Some(TunnelAction::Status) => status(),
+        Some(TunnelAction::Token) => token(),
+        Some(TunnelAction::Logs { lines, no_follow }) => {
+            service::unit_logs(TUNNEL_UNIT, lines, !no_follow)
+        }
+    }
+}

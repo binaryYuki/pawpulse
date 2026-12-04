@@ -1,9 +1,13 @@
 name: CI
 
+# 只改文档时不跑：这些文件不影响构建结果。前端（web/）有自己的工作流 web.yml，
+# 只在 web/ 有改动时才装 Node；这里永远不需要 Node，因为 web/dist 提交在仓库里。
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", ".agents/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", ".agents/**", "LICENSE"]
   # release 工作流复用本工作流作为发布门禁
   workflow_call:
 

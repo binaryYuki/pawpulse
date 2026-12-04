@@ -65,6 +65,8 @@ sudo pawpulse check
 
 The full walkthrough (read-only kubeconfig, distributing config to several nodes, upgrades, uninstall) is in the **[host deployment guide](docs/host.en.md)**.
 
+If you would rather not SSH in for every config change, turn on the **[web panel](docs/panel.en.md)**: `sudo pawpulse tunnel`.
+
 ### As a DaemonSet
 
 You build and push the image yourself; manifests are in `deploy/`. See the **[DaemonSet deployment guide](docs/deploy.en.md)**.
@@ -79,6 +81,8 @@ You build and push the image yourself; manifests are in `deploy/`. See the **[Da
 | `pawpulse service install` | Installs and starts the systemd service (safe to rerun, which is how you upgrade; existing config is kept) |
 | `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | Day-to-day management of the daemon |
 | `pawpulse run` | Runs the agent in the foreground; this is what the daemon and the DaemonSet execute |
+| `pawpulse tunnel` | Put the web panel on the internet through a Cloudflare Tunnel (wizard); manage it with `on` / `off` / `status` / `token` / `logs` |
+| `pawpulse panel` | Run the web panel (loopback only; normally started by the systemd unit that `tunnel` sets up) |
 
 Common `discover` invocations:
 
@@ -190,6 +194,7 @@ Pushed to Better Stack when `metrics.betterstack` is set (this needs a Prometheu
 - DaemonSet: the container runs as non-root (UID 65532) with a read-only root filesystem, all capabilities dropped, no hostNetwork, and no listening port.
 - systemd: runs as root (node kubeconfigs are usually readable by root only) but with every capability dropped, a read-only filesystem, and no listening port; `systemd-analyze security` rates it 3.5 (OK). Use `deploy/host/rbac.yaml` to give it a read-only kubeconfig instead of the admin one.
 - Heartbeat URLs and tokens never appear in logs.
+- Web panel (optional): listens on loopback only and is reached through a Cloudflare Tunnel or SSH forwarding; login uses a one-time token issued on the command line. It is a separate systemd unit and does not weaken the monitoring daemon. See the [panel guide](docs/panel.en.md#security).
 
 ## Development
 
@@ -201,12 +206,22 @@ cargo test
 
 Tests need no cluster and no network access. To release, set the version in `Cargo.toml` to `X.Y.Z`, merge to `main`, and tag that commit `vX.Y.Z`. `release.yml` confirms the tag is on `main`, matches the version, and reruns the full CI; then it builds the binaries for each platform and publishes them to a GitHub Release together with `SHA256SUMS` and `install.sh`. No secrets are needed. The container image is optional: it is built and pushed only when the repository variable `IMAGE_REPOSITORY` (plus registry credentials) is set.
 
+The panel frontend lives in `web/` (React + TanStack Router / Query). Its build output `web/dist` is committed and compiled into the binary, so `cargo build` and everyday CI never need Node; you only need it when changing `web/`:
+
+```sh
+cd web && npm ci
+npm run dev:mock   # no backend, fake data
+npm run build      # rebuild and commit dist after any change; web.yml checks they match
+```
+
 ```
 src/
   cli/home.rs        the home screen (full-screen UI when run without a subcommand)
   cli/discover.rs    the discover subcommand
   cli/check.rs       the check subcommand
   cli/service.rs     the service subcommand (systemd)
+  cli/tunnel.rs      tunnel subcommand (systemd units for cloudflared and the panel)
+  panel/             web panel: HTTP API, login and sessions
   host.rs            conventional paths and env file for host deployment
   discovery/         watches the cluster, builds a per-node view of each Service
   collect/           HTTP/TCP probing, node metrics

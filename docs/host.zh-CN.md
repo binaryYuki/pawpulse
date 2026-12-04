@@ -93,7 +93,7 @@ sudo pawpulse discover -o /etc/pawpulse/targets.yaml
 - 文件可以手工改（`probe`、`down_after`、`sinks`），字段含义见 [README](../README.md#配置)。再次运行 `discover` 时已有条目原样保留。
 - 多个节点用同一份 targets 即可：每个节点只会评估后端在自己身上的那些。在一个节点上生成，再分发到其它节点。
 
-用的是只读 kubeconfig 时，`discover` 也能用它：`sudo KUBECONFIG=/etc/pawpulse/kubeconfig pawpulse discover -o /etc/pawpulse/targets.yaml`。
+`discover` 默认使用守护进程的那份 kubeconfig（包括只读的）；要换一份就加 `--kubeconfig <路径>`。注意 `-o` 是要写入的 targets 文件，不是 kubeconfig。
 
 ## 4. 创建心跳并填入 URL
 
@@ -148,6 +148,8 @@ pawpulse service logs       # 跟随日志，Ctrl-C 退出
 | 升级 | 重新执行第 1 步的安装命令（不带 `--cluster` 也行，然后 `sudo pawpulse service install`）。已有配置原样保留，服务会重启到新版本 |
 | 停止 / 启动 | `sudo pawpulse service stop` / `start` |
 | 卸载 | `sudo pawpulse service uninstall`；加 `--purge` 连同 `/etc/pawpulse` 和二进制一起删除。记得在 Better Stack / Pulsetic 上暂停或删除心跳 |
+
+不想每次都 SSH 上来改配置，可以打开 [Web 管理面板](panel.zh-CN.md)（`sudo pawpulse tunnel`）。
 
 agent 重启或升级时不会发 `/fail`，重启后重新观察到状态才上报，所以短暂重启不会误报。
 

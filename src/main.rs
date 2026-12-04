@@ -7,7 +7,9 @@ use pawpulse::cli::discover::DiscoverArgs;
 use pawpulse::cli::home::{self, Action};
 use pawpulse::cli::service::{self, ServiceArgs};
 use pawpulse::cli::style;
+use pawpulse::cli::tunnel::TunnelArgs;
 use pawpulse::host;
+use pawpulse::panel::PanelArgs;
 use pawpulse::runtime::RunArgs;
 
 const HELP_STYLES: Styles = Styles::styled()
@@ -39,6 +41,10 @@ enum Command {
     Check(CheckArgs),
     /// 管理 systemd 守护进程：install / uninstall / start / stop / restart / status / logs
     Service(ServiceArgs),
+    /// 用 Cloudflare Tunnel 把 Web 管理面板放到公网：向导、on / off / status / token / logs
+    Tunnel(TunnelArgs),
+    /// 运行 Web 管理面板（只监听本机；通常由 `pawpulse tunnel` 配好的 systemd 单元启动）
+    Panel(PanelArgs),
 }
 
 #[tokio::main]
@@ -57,6 +63,8 @@ async fn dispatch(command: Option<Command>) -> anyhow::Result<()> {
         Some(Command::Run(args)) => pawpulse::runtime::run(args).await,
         Some(Command::Check(args)) => pawpulse::cli::check::run(args).await,
         Some(Command::Service(args)) => service::run(args),
+        Some(Command::Tunnel(args)) => pawpulse::cli::tunnel::run(args).await,
+        Some(Command::Panel(args)) => pawpulse::panel::run(args).await,
         None => home_screen().await,
     }
 }

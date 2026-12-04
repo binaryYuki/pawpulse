@@ -233,6 +233,126 @@ fn section(title: &str) {
     eprintln!("\n{}", style::bold(&style::paint(title, style::BRAND)));
 }
 
+/// 体检过程中产生的输出。命令行边跑边打印，面板收集起来一次返回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Emit {
+    Section(&'static str),
+    /// 分组下的说明文字（不是检查项）。
+    Note(String),
+    Item(Item),
+}
+
+/// 跑一遍完整体检。`settings` 由调用方解析好（命令行参数的覆盖也在调用方做）。
+pub async fn collect(settings: &Settings, offline: bool, emit: &mut (dyn FnMut(Emit) + Send)) {
+    let item = |emit: &mut (dyn FnMut(Emit) + Send), level: Level, text: String| {
+        emit(Emit::Item(Item::new(level, text)));
+    };
+
+    emit(Emit::Section("环境"));
+    match (&settings.env.error, settings.env.loaded) {
+        (Some(e), _) => item(
+            emit,
+            Level::Warn,
+            format!(
+                "读不了环境文件 {}（{e}），多半需要 sudo；改用当前进程的环境变量",
+                settings.env.path.display()
+            ),
+        ),
+        (None, true) => item(
+            emit,
+            Level::Ok,
+            format!("环境文件 {}", settings.env.path.display()),
+        ),
+        (None, false) => item(
+            emit,
+            Level::Info,
+            format!(
+                "没有环境文件 {}，使用当前进程的环境变量",
+                settings.env.path.display()
+            ),
+        ),
+    }
+    match &settings.cluster {
+        Some(c) => item(emit, Level::Ok, format!("集群名 {c}")),
+        None => item(
+            emit,
+            Level::Fail,
+            "未设置 CLUSTER，`pawpulse run` 无法启动".into(),
+        ),
+    }
+    match &settings.node_name {
+        Some(n) => item(emit, Level::Ok, format!("节点名 {n}")),
+        None => item(emit, Level::Fail, "无法确定节点名，请设置 NODE_NAME".into()),
+    }
+    // 只在由 systemd 管理的宿主机上有意义：单元去掉了全部 capability。
+    if settings.env.loaded && cfg!(target_os = "linux") {
+        let files = [
+            settings.kubeconfig.as_deref(),
+            settings.targets_file.as_deref(),
+            Some(settings.heartbeats_file.as_path()),
+        ];
+        for path in files.into_iter().flatten() {
+            if let Err(e) = host::daemon_can_read(path) {
+                item(emit, Level::Fail, e);
+            }
+        }
+    }
+
+    // 集群连接：离线模式跳过；ConfigMap 模式下 targets 也要靠它。
+    let client = if offline {
+        None
+    } else {
+        let connect = host::kube_client(settings.kubeconfig.as_deref());
+        match tokio::time::timeout(CLUSTER_TIMEOUT, connect).await {
+            Ok(Ok(c)) => Some(c),
+            Ok(Err(e)) => {
+                item(emit, Level::Fail, format!("{e:#}"));
+                None
+            }
+            Err(_) => {
+                item(emit, Level::Fail, "连接集群超时".into());
+                None
+            }
+        }
+    };
+
+    emit(Emit::Section("配置"));
+    emit(Emit::Note(format!(
+        "targets  {}\n心跳     {}",
+        settings.targets_source(),
+        settings.heartbeats_file.display()
+    )));
+    let targets: Result<Vec<Target>, String> = match (&settings.targets_file, &client) {
+        (Some(path), _) => load_targets_file(path).map_err(|e| e.to_string()),
+        (None, Some(client)) => {
+            let load =
+                load_targets_configmap(client, &settings.namespace, &settings.targets_configmap);
+            tokio::time::timeout(CLUSTER_TIMEOUT, load)
+                .await
+                .unwrap_or_else(|_| Err("读取 ConfigMap 超时".into()))
+        }
+        (None, None) => Err("没有本地 targets 文件，又连不上集群读 ConfigMap".into()),
+    };
+    let heartbeats = load_heartbeats(&settings.heartbeats_file).map_err(|e| e.to_string());
+    for found in check_config(&targets, &heartbeats) {
+        emit(Emit::Item(found));
+    }
+
+    if let Some(client) = &client {
+        emit(Emit::Section("集群"));
+        let empty = Vec::new();
+        let check = check_cluster(
+            client,
+            settings.node_name.as_deref(),
+            targets.as_ref().unwrap_or(&empty),
+        );
+        match tokio::time::timeout(CLUSTER_TIMEOUT * 2, check).await {
+            Ok(found) => found.into_iter().for_each(|i| emit(Emit::Item(i))),
+            Err(_) => item(emit, Level::Fail, "集群检查超时".into()),
+        }
+    }
+}
+
 pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
     let mut settings = Settings::resolve(HostEnv::load(&args.env_file));
     if let Some(p) = args.targets_file {
@@ -246,121 +366,26 @@ pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
     } else if settings.kubeconfig.is_none() {
         settings.kubeconfig = host::find_kubeconfig(None, &settings.env);
     }
-    let mut items = Vec::new();
-    let mut emit = |item: Item| {
-        print(&item);
-        items.push(item);
-    };
 
-    section("环境");
-    match (&settings.env.error, settings.env.loaded) {
-        (Some(e), _) => emit(Item::new(
-            Level::Warn,
-            format!(
-                "读不了环境文件 {}（{e}），多半需要 sudo；改用当前进程的环境变量",
-                settings.env.path.display()
-            ),
-        )),
-        (None, true) => emit(Item::new(
-            Level::Ok,
-            format!("环境文件 {}", settings.env.path.display()),
-        )),
-        (None, false) => emit(Item::new(
-            Level::Info,
-            format!(
-                "没有环境文件 {}，使用当前进程的环境变量",
-                settings.env.path.display()
-            ),
-        )),
-    }
-    match &settings.cluster {
-        Some(c) => emit(Item::new(Level::Ok, format!("集群名 {c}"))),
-        None => emit(Item::new(
-            Level::Fail,
-            "未设置 CLUSTER，`pawpulse run` 无法启动",
-        )),
-    }
-
-    match &settings.node_name {
-        Some(n) => emit(Item::new(Level::Ok, format!("节点名 {n}"))),
-        None => emit(Item::new(Level::Fail, "无法确定节点名，请设置 NODE_NAME")),
-    }
-    // 只在由 systemd 管理的宿主机上有意义：单元去掉了全部 capability。
-    if settings.env.loaded && cfg!(target_os = "linux") {
-        let files = [
-            settings.kubeconfig.as_deref(),
-            settings.targets_file.as_deref(),
-            Some(settings.heartbeats_file.as_path()),
-        ];
-        for path in files.into_iter().flatten() {
-            if let Err(e) = host::daemon_can_read(path) {
-                emit(Item::new(Level::Fail, e));
+    let (mut fails, mut warns) = (0, 0);
+    let mut emit = |e: Emit| match e {
+        Emit::Section(title) => section(title),
+        Emit::Note(text) => {
+            for line in text.lines() {
+                eprintln!("{}", style::paint(&format!("  {line}"), style::DIM));
             }
         }
-    }
-
-    // 集群连接：离线模式跳过；ConfigMap 模式下 targets 也要靠它。
-    let client = if args.offline {
-        None
-    } else {
-        let connect = host::kube_client(settings.kubeconfig.as_deref());
-        match tokio::time::timeout(CLUSTER_TIMEOUT, connect).await {
-            Ok(Ok(c)) => Some(c),
-            Ok(Err(e)) => {
-                emit(Item::new(Level::Fail, format!("{e:#}")));
-                None
+        Emit::Item(item) => {
+            match item.level {
+                Level::Fail => fails += 1,
+                Level::Warn => warns += 1,
+                _ => {}
             }
-            Err(_) => {
-                emit(Item::new(Level::Fail, "连接集群超时"));
-                None
-            }
+            print(&item);
         }
     };
+    collect(&settings, args.offline, &mut emit).await;
 
-    section("配置");
-    eprintln!(
-        "{}",
-        style::paint(
-            &format!(
-                "  targets  {}\n  心跳     {}",
-                settings.targets_source(),
-                settings.heartbeats_file.display()
-            ),
-            style::DIM
-        )
-    );
-    let targets: Result<Vec<Target>, String> = match (&settings.targets_file, &client) {
-        (Some(path), _) => load_targets_file(path).map_err(|e| e.to_string()),
-        (None, Some(client)) => {
-            let load =
-                load_targets_configmap(client, &settings.namespace, &settings.targets_configmap);
-            tokio::time::timeout(CLUSTER_TIMEOUT, load)
-                .await
-                .unwrap_or_else(|_| Err("读取 ConfigMap 超时".into()))
-        }
-        (None, None) => Err("没有本地 targets 文件，又连不上集群读 ConfigMap".into()),
-    };
-    let heartbeats = load_heartbeats(&settings.heartbeats_file).map_err(|e| e.to_string());
-    for item in check_config(&targets, &heartbeats) {
-        emit(item);
-    }
-
-    if let Some(client) = &client {
-        section("集群");
-        let empty = Vec::new();
-        let check = check_cluster(
-            client,
-            settings.node_name.as_deref(),
-            targets.as_ref().unwrap_or(&empty),
-        );
-        match tokio::time::timeout(CLUSTER_TIMEOUT * 2, check).await {
-            Ok(found) => found.into_iter().for_each(&mut emit),
-            Err(_) => emit(Item::new(Level::Fail, "集群检查超时")),
-        }
-    }
-
-    let count = |l: Level| items.iter().filter(|i| i.level == l).count();
-    let (fails, warns) = (count(Level::Fail), count(Level::Warn));
     eprintln!();
     if fails > 0 {
         bail!("检查未通过：{fails} 项失败，{warns} 项警告");

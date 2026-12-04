@@ -1,0 +1,48 @@
+name: Web
+
+# 面板前端（web/）的检查。只有 web/ 下有改动时才触发：平时的 Rust CI 和发布构建都不装 Node，
+# 因为构建产物 web/dist 提交在仓库里，直接编进二进制。
+#
+# 这里保证两件事：前端能通过类型检查和构建；提交的 web/dist 就是当前源码的构建结果
+# （否则二进制里带的会是旧面板）。
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", ".github/workflows/web.yml"]
+  pull_request:
+    paths: ["web/**", ".github/workflows/web.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: 类型检查 / 构建 / dist 与源码一致
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: 提交的 web/dist 必须与源码的构建结果一致
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            git status --short -- dist
+            git diff --stat -- dist
+            echo "::error::web/dist 与源码不一致：请在 web/ 下运行 npm run build 并提交 dist"
+            exit 1
+          fi

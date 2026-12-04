@@ -274,6 +274,52 @@ pub fn parse_heartbeats(yaml: &str) -> Result<Heartbeats, ConfigError> {
     Ok(Heartbeats { urls, metrics })
 }
 
+/// 把心跳配置渲染回文件。键按字典序输出，保证重复写入结果稳定。
+///
+/// 这是面板改 URL 时用的：整份文件重写，原文件里的注释不会保留。
+pub fn render_heartbeats(hb: &Heartbeats) -> String {
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize)]
+    struct Endpoint<'a> {
+        host: &'a str,
+        token: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Metrics<'a> {
+        betterstack: Endpoint<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct File<'a> {
+        heartbeats: BTreeMap<String, BTreeMap<&'static str, &'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        metrics: Option<Metrics<'a>>,
+    }
+
+    let file = File {
+        heartbeats: hb
+            .urls
+            .iter()
+            .filter(|(_, sinks)| !sinks.is_empty())
+            .map(|(service, sinks)| {
+                let sinks = sinks
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.expose()))
+                    .collect();
+                (service.to_string(), sinks)
+            })
+            .collect(),
+        metrics: hb.metrics.as_ref().map(|m| Metrics {
+            betterstack: Endpoint {
+                host: &m.host,
+                token: m.token.expose(),
+            },
+        }),
+    };
+    let body = serde_yaml_ng::to_string(&file).unwrap_or_else(|_| "heartbeats: {}\n".to_owned());
+    format!("# 每个 target 的心跳 URL。键是 命名空间/服务名，必须与 targets 一致。\n{body}")
+}
+
 // ---------------------------------------------------------------------------
 // 热加载
 // ---------------------------------------------------------------------------
