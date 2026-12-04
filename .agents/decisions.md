@@ -107,6 +107,22 @@ D8 把 Up/Down 交给 Pod 的 Ready 条件，没配 readinessProbe 的服务 Rea
 
 验证：在"k3s 容器 + 带 systemd 的 Debian 容器"里用只读 kubeconfig 跑通了安装脚本、discover、check、心跳 GET、`/fail` 带原因、升级、卸载（接收端是本地假服务）。没有覆盖：真实的 Better Stack / Pulsetic、amd64 与 macOS 的 CI 构建、节点到 Pod IP 的探测。
 
+### D11. Web 管理面板与 Cloudflare Tunnel（2026-12-04，用户决定）
+
+用户要求：`pawpulse tunnel` 提示输入 Cloudflare Tunnel 配置，经 tunnel 反代一个 TanStack 写的、覆盖命令行功能的管理面板；用命令行生成的一次性 token 登录；配置完可以关闭 tunnel；Node 只在前端有改动时才进 CI。
+
+- **两个独立的 systemd 单元**，和监控守护进程分开：`pawpulse-panel`（`pawpulse panel`，拒绝监听回环以外的地址）与 `pawpulse-tunnel`（cloudflared，`DynamicUser`、无 capability）。面板要写 `/etc/pawpulse`、调 systemctl，所以保留 root 的 capability，文件系统除配置目录外只读。tunnel 对面板是 `Wants` 而不是 `Requires`：面板重启不连带换掉临时地址。
+- **两种模式**：`token`（Cloudflare 账号的 tunnel token，存 `/etc/pawpulse/tunnel.env` 0600，经 `TUNNEL_TOKEN` 环境变量传给 cloudflared，不进单元文件和命令行；开机自启）和 `quick`（trycloudflare.com 临时地址，不自启）。cloudflared 没有可用的 Rust 实现，找不到时询问后从官方发布页下载；官方不提供校验和，只做了"能以 cloudflared 身份执行"的检查。
+- **登录**：256 位随机 token，磁盘只存 SHA-256 和过期时间，10 分钟有效；校验通过后删除记录文件，删除成功的请求才算登录成功（并发提交只有一个能进）。token 放在链接的 `#` 后面，不进任何访问日志。会话在面板内存里，12 小时，最多 8 个。改状态的请求要求自定义请求头 + `SameSite=Strict` cookie。
+- **面板不提供**安装、卸载和改 `pawpulse.env`。保存 targets / 心跳 URL 会重写整个文件（注释不保留）；已保存的心跳 URL 只回显打码后的值。
+- **日志用带游标的轮询而不是 SSE**：实测 quick tunnel 不转发 SSE。
+- **前端产物提交进仓库**（`web/dist`，文件名固定不带 hash，`include_bytes!` 编进二进制）。这样 `cargo build`、日常 CI、发布构建都不需要 Node；`web.yml` 只在 `web/**` 有改动时触发，检查类型、构建，并要求提交的 dist 与源码的构建结果一致。代价是仓库里有构建产物，改前端必须记得重新构建。发布门禁另外核对 `web/package.json` 与 `Cargo.toml` 版本一致。
+- **CI 耗时**：`ci.yml` 对纯文档改动不触发；`release.yml` 的构建与 CI 并行，发布一步同时要求两者通过。
+- `service uninstall` 会顺带停掉并移除面板和 tunnel 的单元；`service install`（升级）会 try-restart 面板。
+- 版本号升到 0.3.0。
+
+验证：在"k3s 容器 + 带 systemd 的 Debian 容器"里跑通了 `tunnel --quick`（真实下载 cloudflared、真实经 trycloudflare.com 访问）、一次性登录、选择服务、心跳 URL、体检、重启守护进程、日志、关闭 tunnel。没有覆盖：`token` 模式对真实 Cloudflare 账号、amd64、新的 `web.yml` 与改动后的 `release.yml` 在 GitHub 上的实际运行。
+
 ## 待确认（需要人来验证或决定）
 
 ### Q1. Pulsetic 是否有创建心跳的 API、是否有显式失败端点

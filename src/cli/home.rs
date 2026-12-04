@@ -28,8 +28,8 @@ use crate::cli::style;
 use crate::config::{load_heartbeats, load_targets_file};
 use crate::host::{self, HostEnv, Settings};
 use crate::model::{
-    ConfigError, Heartbeats, ProbeKind, ProbeMode, Scheme, ServiceRef, ServiceView, SinkKind,
-    Snapshot, Target,
+    ConfigError, Heartbeats, ProbeKind, ProbeMode, ProbeSpec, Scheme, ServiceRef, ServiceView,
+    SinkKind, Snapshot, Target,
 };
 use crate::state::availability_from;
 
@@ -568,26 +568,28 @@ fn render_cards(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(card(theme, "集群", lines), c);
 }
 
-fn probe_text(target: &Target) -> String {
+pub(crate) fn probe_text(target: &Target) -> String {
     match &target.probe {
         None => "仅看就绪数".into(),
-        Some(spec) => {
-            let what = match &spec.kind {
-                ProbeKind::Http { port, path, scheme } => {
-                    let scheme = if *scheme == Scheme::Https {
-                        "https"
-                    } else {
-                        "http"
-                    };
-                    format!("{scheme} :{port}{path}")
-                }
-                ProbeKind::Tcp { port } => format!("tcp :{port}"),
+        Some(spec) => probe_spec_text(spec),
+    }
+}
+
+pub(crate) fn probe_spec_text(spec: &ProbeSpec) -> String {
+    let what = match &spec.kind {
+        ProbeKind::Http { port, path, scheme } => {
+            let scheme = if *scheme == Scheme::Https {
+                "https"
+            } else {
+                "http"
             };
-            match spec.mode {
-                ProbeMode::OnFailure => what,
-                ProbeMode::Always => format!("{what}（持续）"),
-            }
+            format!("{scheme} :{port}{path}")
         }
+        ProbeKind::Tcp { port } => format!("tcp :{port}"),
+    };
+    match spec.mode {
+        ProbeMode::OnFailure => what,
+        ProbeMode::Always => format!("{what}（持续）"),
     }
 }
 

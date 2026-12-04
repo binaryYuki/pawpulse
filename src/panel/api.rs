@@ -1,0 +1,809 @@
+//! 面板的 JSON 接口。字段含义以 `web/src/api/types.ts` 为准，两边要一起改。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::StatusCode;
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+
+use super::{AppState, Cluster, SESSION_COOKIE, auth, session_cookie};
+use crate::cli::check::{self, Emit, Level};
+use crate::cli::discover::{build_targets, render_targets, rows};
+use crate::cli::home::{probe_spec_text, probe_text};
+use crate::cli::service::{self, DaemonStatus};
+use crate::cli::tunnel;
+use crate::config::{
+    extract_targets_yaml, load_heartbeats, load_targets_file, parse_heartbeats, parse_targets,
+    render_heartbeats,
+};
+use crate::host::{PANEL_UNIT, Settings, TUNNEL_UNIT, UNIT_NAME};
+use crate::model::{ConfigError, Heartbeats, SecretString, ServiceRef, SinkKind, Snapshot, Target};
+use crate::state::availability_from;
+
+const ALL_SINKS: [SinkKind; 2] = [SinkKind::Betterstack, SinkKind::Pulsetic];
+const MAX_URL_LEN: usize = 2048;
+const MAX_LOG_LINES: u32 = 1000;
+
+// ---------------------------------------------------------------------------
+// 错误
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(serde_json::json!({ "error": self.message })),
+        )
+            .into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+/// 在阻塞线程池里执行（systemctl、journalctl 这类）。
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ApiError::internal("后台任务异常结束"))
+}
+
+// ---------------------------------------------------------------------------
+// 登录
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    token: String,
+}
+
+fn cookie(value: &str, max_age: u64, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    let text = format!(
+        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    );
+    HeaderValue::from_str(&text).unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// 经过 tunnel 时浏览器看到的是 https，cookie 要带 Secure；本机直连（SSH 转发）是 http，带了反而存不下。
+fn via_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+}
+
+pub async fn login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> ApiResult<Response> {
+    let now = Instant::now();
+    if !state.throttle.allowed(now) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "尝试次数过多，请一分钟后再试",
+        ));
+    }
+    let token = body.token.trim().to_owned();
+    let path = state.login_file.clone();
+    let ok = blocking(move || auth::consume_login_token(&path, &token, auth::unix_now())).await?;
+    if !ok {
+        state.throttle.record_failure(now);
+        tracing::warn!("面板登录失败：token 无效、已用过或已过期");
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "登录链接无效、已经用过或已过期。请在服务器上运行 sudo pawpulse tunnel token 重新生成",
+        ));
+    }
+    let session = state
+        .sessions
+        .create(now)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    tracing::info!("面板登录成功，已建立新会话");
+    let cookie = cookie(&session, auth::SESSION_TTL.as_secs(), via_https(&headers));
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+}
+
+pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = session_cookie(&headers) {
+        state.sessions.revoke(token);
+    }
+    let cleared = cookie("", 0, via_https(&headers));
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cleared)]).into_response()
+}
+
+pub async fn session() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+// ---------------------------------------------------------------------------
+// 共用
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct UnitView {
+    state: &'static str,
+    detail: Option<String>,
+}
+
+impl From<DaemonStatus> for UnitView {
+    fn from(status: DaemonStatus) -> Self {
+        let (state, detail) = match status {
+            DaemonStatus::Active { since } => ("active", since),
+            DaemonStatus::Inactive(s) => ("inactive", Some(s)),
+            DaemonStatus::Failed => ("failed", None),
+            DaemonStatus::NotInstalled => ("not_installed", None),
+            DaemonStatus::Unsupported => ("unsupported", None),
+        };
+        Self { state, detail }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ClusterView {
+    state: &'static str,
+    error: Option<String>,
+}
+
+/// 集群连接状态，以及（同步完成时）某一份快照。
+fn cluster_view(
+    cluster: &Cluster,
+    pick: impl Fn(&Cluster) -> Option<Snapshot>,
+) -> (ClusterView, Option<Snapshot>) {
+    let view = |state, error| ClusterView { state, error };
+    match cluster {
+        Cluster::Connecting => (view("connecting", None), None),
+        Cluster::Failed(e) => (view("failed", Some(e.clone())), None),
+        Cluster::Ready { .. } => match pick(cluster) {
+            Some(s) => (view("synced", None), Some(s)),
+            // 已连上但首次 list 还没完成。
+            None => (view("connecting", None), None),
+        },
+    }
+}
+
+fn local_snapshot(cluster: &Cluster) -> Option<Snapshot> {
+    match cluster {
+        Cluster::Ready { local, .. } => local.borrow().clone(),
+        _ => None,
+    }
+}
+
+fn full_snapshot(cluster: &Cluster) -> Option<Snapshot> {
+    match cluster {
+        Cluster::Ready { all, .. } => all.borrow().clone(),
+        _ => None,
+    }
+}
+
+const CONFIGMAP_MODE: &str = "守护进程的 targets 来自 ConfigMap，面板只能管理本地的 targets 文件";
+
+fn load_targets(settings: &Settings) -> Result<Vec<Target>, String> {
+    match &settings.targets_file {
+        Some(path) => load_targets_file(path).map_err(|e| e.to_string()),
+        None => Err(CONFIGMAP_MODE.into()),
+    }
+}
+
+/// 文件不存在算空配置：首次使用时还没有人写过它。
+fn absent_as_default<T: Default>(result: Result<T, ConfigError>) -> Result<T, String> {
+    match result {
+        Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(T::default())
+        }
+        other => other.map_err(|e| e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 总览
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct SinkStatus {
+    sink: SinkKind,
+    configured: bool,
+}
+
+#[derive(Serialize)]
+pub struct TargetView {
+    service: String,
+    probe: Option<String>,
+    down_after_secs: u64,
+    sinks: Vec<SinkStatus>,
+    found: Option<bool>,
+    ready: Option<u32>,
+    pods: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub struct TunnelView {
+    mode: Option<&'static str>,
+    state: &'static str,
+    url: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct Overview {
+    version: &'static str,
+    cluster: Option<String>,
+    node_name: Option<String>,
+    kubeconfig: Option<String>,
+    targets_source: String,
+    heartbeats_file: String,
+    daemon: UnitView,
+    cluster_state: ClusterView,
+    targets_error: Option<String>,
+    heartbeats_error: Option<String>,
+    targets: Vec<TargetView>,
+    tunnel: TunnelView,
+}
+
+pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Overview>> {
+    let settings = state.settings();
+    let cluster = state.cluster();
+    let (cluster_state, local) = cluster_view(&cluster, local_snapshot);
+    let all = full_snapshot(&cluster);
+    let targets = load_targets(&settings);
+    let heartbeats = absent_as_default(load_heartbeats(&settings.heartbeats_file));
+    let (daemon, tunnel) = blocking(|| (service::unit_status(UNIT_NAME), tunnel::info())).await?;
+
+    let hb = heartbeats.as_ref().ok();
+    let views = targets
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|t| {
+            let availability = local
+                .as_ref()
+                .map(|s| s.get(&t.service).map(availability_from).unwrap_or_default());
+            TargetView {
+                service: t.service.to_string(),
+                probe: t.probe.as_ref().map(|_| probe_text(t)),
+                down_after_secs: t.down_after.as_secs(),
+                sinks: t
+                    .sinks
+                    .iter()
+                    .map(|sink| SinkStatus {
+                        sink: *sink,
+                        configured: hb.is_some_and(|hb| hb.url(&t.service, *sink).is_some()),
+                    })
+                    .collect(),
+                found: all.as_ref().map(|s| s.contains_key(&t.service)),
+                ready: availability.as_ref().map(|a| a.ready),
+                pods: availability.as_ref().map(|a| a.desired),
+            }
+        })
+        .collect();
+
+    Ok(Json(Overview {
+        version: env!("CARGO_PKG_VERSION"),
+        cluster: settings.cluster.clone(),
+        node_name: settings.node_name.clone(),
+        kubeconfig: settings
+            .kubeconfig
+            .as_ref()
+            .map(|p| p.display().to_string()),
+        targets_source: settings.targets_source(),
+        heartbeats_file: settings.heartbeats_file.display().to_string(),
+        daemon: daemon.into(),
+        cluster_state,
+        targets_error: targets.err(),
+        heartbeats_error: heartbeats.err(),
+        targets: views,
+        tunnel: TunnelView {
+            mode: tunnel.config.as_ref().map(|c| c.mode.as_str()),
+            state: UnitView::from(tunnel.tunnel).state,
+            url: tunnel.url,
+        },
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 选择服务
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct PortView {
+    port: u16,
+    target_port: u16,
+}
+
+#[derive(Serialize)]
+pub struct ServiceItem {
+    service: String,
+    ports: Vec<PortView>,
+    pods: usize,
+    workload: String,
+    probe: Option<String>,
+    missing_readiness_probe: bool,
+    selected: bool,
+}
+
+#[derive(Serialize)]
+pub struct Services {
+    cluster_state: ClusterView,
+    items: Vec<ServiceItem>,
+}
+
+pub async fn services(State(state): State<Arc<AppState>>) -> Json<Services> {
+    let settings = state.settings();
+    let (cluster_state, snapshot) = cluster_view(&state.cluster(), full_snapshot);
+    let selected: HashSet<ServiceRef> = load_targets(&settings)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.service)
+        .collect();
+    let items = snapshot
+        .map(|s| rows(&s))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| ServiceItem {
+            selected: selected.contains(&row.service),
+            service: row.service.to_string(),
+            ports: row
+                .ports
+                .iter()
+                .map(|p| PortView {
+                    port: p.port,
+                    target_port: p.target_port,
+                })
+                .collect(),
+            pods: row.pods,
+            workload: row.workload,
+            probe: row.probe.as_ref().map(probe_spec_text),
+            missing_readiness_probe: row.missing_readiness_probe,
+        })
+        .collect();
+    Json(Services {
+        cluster_state,
+        items,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct TargetsBody {
+    services: Vec<String>,
+    sinks: Vec<SinkKind>,
+}
+
+/// 由选中的服务生成 targets 文件内容。纯函数：已有条目原样保留，生成后回读自检。
+pub fn plan_targets(
+    snapshot: &HashMap<ServiceRef, crate::model::ServiceView>,
+    services: &[String],
+    sinks: &[SinkKind],
+    existing: &[Target],
+) -> Result<(String, usize), String> {
+    if sinks.is_empty() {
+        return Err("至少选择一个上报目标（betterstack / pulsetic）".into());
+    }
+    let selected = services
+        .iter()
+        .map(|s| s.parse::<ServiceRef>().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let targets = build_targets(snapshot, &selected, existing, sinks)?;
+    let text = render_targets(&targets);
+    let reparsed = extract_targets_yaml(&text)
+        .and_then(|inner| parse_targets(&inner).map_err(|e| e.to_string()))
+        .map_err(|e| format!("自检失败：{e}"))?;
+    if reparsed != targets {
+        return Err("自检失败：生成的 targets 回读后与预期不一致".into());
+    }
+    Ok((text, targets.len()))
+}
+
+pub async fn put_targets(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TargetsBody>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let settings = state.settings();
+    let Some(path) = settings.targets_file.clone() else {
+        return Err(ApiError::bad_request(CONFIGMAP_MODE));
+    };
+    let Some(snapshot) = full_snapshot(&state.cluster()) else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "集群还没有同步完成，稍后再保存",
+        ));
+    };
+    // 现有文件坏了就不覆盖：里面可能有手写的探测配置，交给人在服务器上处理。
+    let existing = absent_as_default(load_targets_file(&path)).map_err(|e| {
+        ApiError::bad_request(format!(
+            "现有的 {} 无效，请先在服务器上修复：{e}",
+            path.display()
+        ))
+    })?;
+    let (text, count) = plan_targets(&snapshot, &body.services, &body.sinks, &existing)
+        .map_err(ApiError::bad_request)?;
+    blocking(move || service::write_file(&path, &text, 0o644))
+        .await?
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    tracing::info!(count, "面板更新了 targets");
+    Ok(Json(serde_json::json!({ "count": count })))
+}
+
+// ---------------------------------------------------------------------------
+// 心跳 URL
+// ---------------------------------------------------------------------------
+
+/// 打码：只留主机名和末尾 4 个字符，够人认出是哪一条，又不足以拿去上报。
+pub fn mask_url(url: &str) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".to_owned());
+    let tail: String = {
+        let chars: Vec<char> = url.chars().collect();
+        chars[chars.len().saturating_sub(4)..].iter().collect()
+    };
+    format!("{host}/…{tail}")
+}
+
+#[derive(Serialize)]
+pub struct HeartbeatSink {
+    sink: SinkKind,
+    required: bool,
+    configured: bool,
+    masked: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct HeartbeatItem {
+    service: String,
+    in_targets: bool,
+    sinks: Vec<HeartbeatSink>,
+}
+
+#[derive(Serialize)]
+pub struct MetricsView {
+    configured: bool,
+    host: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct HeartbeatsView {
+    error: Option<String>,
+    items: Vec<HeartbeatItem>,
+    metrics: MetricsView,
+}
+
+pub async fn heartbeats(State(state): State<Arc<AppState>>) -> Json<HeartbeatsView> {
+    let settings = state.settings();
+    let targets = load_targets(&settings).unwrap_or_default();
+    let loaded = absent_as_default(load_heartbeats(&settings.heartbeats_file));
+    let empty = Heartbeats::default();
+    let hb = loaded.as_ref().unwrap_or(&empty);
+
+    // 每个服务要展示哪些 sink：targets 要求的，加上文件里已经有的。
+    let mut wanted: BTreeMap<&ServiceRef, (bool, Vec<SinkKind>)> = BTreeMap::new();
+    for t in &targets {
+        wanted.insert(&t.service, (true, t.sinks.clone()));
+    }
+    for service in hb.urls.keys() {
+        wanted.entry(service).or_insert((false, Vec::new()));
+    }
+    let mut items: Vec<HeartbeatItem> = wanted
+        .into_iter()
+        .map(|(service, (in_targets, required))| HeartbeatItem {
+            service: service.to_string(),
+            in_targets,
+            sinks: ALL_SINKS
+                .into_iter()
+                .filter_map(|sink| {
+                    let url = hb.url(service, sink);
+                    let required = required.contains(&sink);
+                    (required || url.is_some()).then(|| HeartbeatSink {
+                        sink,
+                        required,
+                        configured: url.is_some(),
+                        masked: url.map(|u| mask_url(u.expose())),
+                    })
+                })
+                .collect(),
+        })
+        .collect();
+    items.sort_by(|a, b| (!a.in_targets, &a.service).cmp(&(!b.in_targets, &b.service)));
+
+    Json(HeartbeatsView {
+        metrics: MetricsView {
+            configured: hb.metrics.is_some(),
+            host: hb.metrics.as_ref().map(|m| m.host.clone()),
+        },
+        error: loaded.err(),
+        items,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct HeartbeatBody {
+    service: String,
+    sink: SinkKind,
+    url: Option<String>,
+}
+
+/// 校验要保存的心跳 URL。
+pub fn validate_heartbeat_url(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.len() > MAX_URL_LEN {
+        return Err("URL 太长".into());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "不是有效的 URL".to_owned())?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
+        return Err("心跳 URL 必须以 https:// 或 http:// 开头".into());
+    }
+    Ok(url.to_owned())
+}
+
+/// 改一条心跳 URL 后的新文件内容。纯函数；`url` 为 `None` 表示清除。
+pub fn plan_heartbeat(
+    mut hb: Heartbeats,
+    service: &str,
+    sink: SinkKind,
+    url: Option<&str>,
+) -> Result<String, String> {
+    let service: ServiceRef = service
+        .parse()
+        .map_err(|e: crate::model::ServiceRefParseError| e.to_string())?;
+    match url {
+        Some(url) => {
+            let url = validate_heartbeat_url(url)?;
+            hb.urls
+                .entry(service)
+                .or_default()
+                .insert(sink, SecretString::new(url));
+        }
+        None => {
+            if let Some(sinks) = hb.urls.get_mut(&service) {
+                sinks.remove(&sink);
+            }
+        }
+    }
+    hb.urls.retain(|_, sinks| !sinks.is_empty());
+    let text = render_heartbeats(&hb);
+    match parse_heartbeats(&text) {
+        Ok(reparsed) if reparsed == hb => Ok(text),
+        _ => Err("自检失败：生成的心跳文件回读后与预期不一致".into()),
+    }
+}
+
+pub async fn put_heartbeat(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<HeartbeatBody>,
+) -> ApiResult<StatusCode> {
+    let path = state.settings().heartbeats_file;
+    // 现有文件解析不了就不动它，否则会把别的条目一起冲掉。
+    let current = absent_as_default(load_heartbeats(&path)).map_err(|e| {
+        ApiError::bad_request(format!(
+            "现有的 {} 无效，请先在服务器上修复：{e}",
+            path.display()
+        ))
+    })?;
+    let text = plan_heartbeat(current, &body.service, body.sink, body.url.as_deref())
+        .map_err(ApiError::bad_request)?;
+    let action = if body.url.is_some() {
+        "设置"
+    } else {
+        "清除"
+    };
+    blocking(move || service::write_file(&path, &text, 0o600))
+        .await?
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    tracing::info!(service = %body.service, sink = body.sink.as_str(), "面板{action}了心跳 URL");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// 体检
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct CheckItem {
+    level: &'static str,
+    text: String,
+}
+
+#[derive(Serialize)]
+pub struct CheckSection {
+    title: String,
+    items: Vec<CheckItem>,
+}
+
+#[derive(Serialize)]
+pub struct CheckReport {
+    failed: usize,
+    sections: Vec<CheckSection>,
+}
+
+/// 把体检的输出流整理成分组报告。分组下的说明文字作为 info 条目。
+pub fn build_report(events: Vec<Emit>) -> CheckReport {
+    let mut sections: Vec<CheckSection> = Vec::new();
+    let mut failed = 0;
+    for event in events {
+        let item = match event {
+            Emit::Section(title) => {
+                sections.push(CheckSection {
+                    title: title.to_owned(),
+                    items: Vec::new(),
+                });
+                continue;
+            }
+            Emit::Note(text) => CheckItem {
+                level: "info",
+                text,
+            },
+            Emit::Item(item) => CheckItem {
+                level: match item.level {
+                    Level::Ok => "ok",
+                    Level::Info => "info",
+                    Level::Warn => "warn",
+                    Level::Fail => {
+                        failed += 1;
+                        "fail"
+                    }
+                },
+                text: item.text,
+            },
+        };
+        if let Some(section) = sections.last_mut() {
+            section.items.push(item);
+        }
+    }
+    CheckReport { failed, sections }
+}
+
+pub async fn check(State(state): State<Arc<AppState>>) -> Json<CheckReport> {
+    let settings = state.settings();
+    let mut events = Vec::new();
+    check::collect(&settings, false, &mut |e| events.push(e)).await;
+    Json(build_report(events))
+}
+
+// ---------------------------------------------------------------------------
+// 守护进程与日志
+// ---------------------------------------------------------------------------
+
+pub async fn daemon_action(UrlPath(action): UrlPath<String>) -> ApiResult<StatusCode> {
+    let verb = match action.as_str() {
+        "start" => "start",
+        "stop" => "stop",
+        "restart" => "restart",
+        _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "没有这个操作")),
+    };
+    blocking(move || service::systemctl_captured(&[verb, UNIT_NAME]))
+        .await?
+        .map_err(ApiError::internal)?;
+    tracing::info!(action = verb, "面板操作了守护进程");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct LogsQuery {
+    unit: Option<String>,
+    lines: Option<u32>,
+    /// 上一次返回的游标；给了就只取它之后的新日志。
+    after: Option<String>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct LogsPage {
+    lines: Vec<String>,
+    /// 下次请求带上它。没有新日志时原样返回请求里的游标。
+    cursor: Option<String>,
+}
+
+/// 拆开 `journalctl --show-cursor` 的输出：正文各行，以及末尾的 `-- cursor: …`。
+pub fn parse_journal(output: &str, previous: Option<String>) -> LogsPage {
+    let mut lines: Vec<String> = output.lines().map(str::to_owned).collect();
+    let cursor = match lines.last().and_then(|l| l.strip_prefix("-- cursor: ")) {
+        Some(c) => {
+            let c = c.trim().to_owned();
+            lines.pop();
+            Some(c)
+        }
+        None => previous,
+    };
+    // journalctl 在没有任何条目时会打印 "-- No entries --"。
+    lines.retain(|l| l != "-- No entries --");
+    LogsPage { lines, cursor }
+}
+
+/// 日志用轮询而不是长连接（SSE）：Cloudflare 的临时地址（quick tunnel）不转发 SSE，
+/// 轮询在两种 tunnel 模式和 SSH 转发下都一样能用，也不用为每个浏览器标签常驻一个 journalctl。
+pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
+    let unit = match query.unit.as_deref().unwrap_or("daemon") {
+        "daemon" => UNIT_NAME,
+        "tunnel" => TUNNEL_UNIT,
+        "panel" => PANEL_UNIT,
+        _ => return Err(ApiError::bad_request("unit 只能是 daemon、tunnel 或 panel")),
+    };
+    let after = query.after.filter(|c| !c.is_empty());
+    if after
+        .as_ref()
+        .is_some_and(|c| c.len() > 512 || c.starts_with('-'))
+    {
+        return Err(ApiError::bad_request("游标无效"));
+    }
+    let mut command = tokio::process::Command::new("journalctl");
+    command
+        .args(["-u", unit, "-o", "short-iso", "--no-pager", "--show-cursor"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match &after {
+        Some(cursor) => command.arg(format!("--after-cursor={cursor}")),
+        None => command.args([
+            "-n",
+            &query.lines.unwrap_or(200).min(MAX_LOG_LINES).to_string(),
+        ]),
+    };
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| ApiError::internal("读取日志超时"))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                format!("无法执行 journalctl：{e}"),
+            )
+        })?;
+    let mut page = parse_journal(&String::from_utf8_lossy(&output.stdout), after);
+    // 一次轮询之间攒下的日志极多时只留最新的一段，游标仍指向末尾。
+    let excess = page.lines.len().saturating_sub(MAX_LOG_LINES as usize);
+    page.lines.drain(..excess);
+    Ok(Json(page))
+}
+
+// ---------------------------------------------------------------------------
+// Tunnel
+// ---------------------------------------------------------------------------
+
+/// 关闭 tunnel 和面板自己。先把响应发回去再动手，否则浏览器收不到结果。
+pub async fn tunnel_off(State(state): State<Arc<AppState>>) -> StatusCode {
+    tracing::warn!("面板请求关闭 tunnel，面板即将停止");
+    let login_file = state.login_file.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = auth::revoke_login_token(Path::new(&login_file));
+            // --no-block：面板在停自己，不能等这条命令返回。
+            let _ = service::systemctl_captured(&[
+                "disable",
+                "--now",
+                "--no-block",
+                TUNNEL_UNIT,
+                PANEL_UNIT,
+            ]);
+        })
+        .await;
+    });
+    StatusCode::NO_CONTENT
+}

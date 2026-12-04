@@ -44,6 +44,8 @@ RUN mkdir -p src \
  && rm -rf src
 
 # 业务层
+# 面板前端的构建产物提交在仓库里，由 include_bytes! 编进二进制，这里不需要 Node
+COPY web/dist ./web/dist
 COPY src ./src
 RUN touch src/main.rs src/lib.rs \
  && cargo zigbuild --release --locked --target "$(cat /rust-target)" \

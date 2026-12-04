@@ -9,7 +9,7 @@ name: Release
 #   SHA256SUMS                    上面三个包的校验和
 #   install.sh                    安装脚本
 #
-# 发布门禁（都过才会构建）：
+# 发布门禁（都过才会发布；构建与 CI 并行以节省时间）：
 #   1. tag 指向的提交必须已经合并进 main；
 #   2. tag 必须等于 Cargo.toml 里的版本号（否则 `pawpulse --version` 会和发布页对不上）；
 #   3. 对该提交重新跑一遍完整 CI 且全部通过。
@@ -46,6 +46,12 @@ jobs:
             echo "::error::tag 是 $GITHUB_REF_NAME，但 Cargo.toml 的版本是 $version（应打 tag v$version）"
             exit 1
           fi
+          # 面板前端用 package.json 的版本号给资源加 ?v= 做缓存失效；版本没跟上，浏览器会继续用旧面板。
+          web=$(grep -m1 '"version"' web/package.json | cut -d'"' -f4)
+          if [ "$web" != "$version" ]; then
+            echo "::error::web/package.json 的版本是 $web，Cargo.toml 是 $version：请同步后在 web/ 下重新 npm run build 并提交 dist"
+            exit 1
+          fi
 
   ci:
     name: CI 必须全部通过
@@ -53,7 +59,8 @@ jobs:
 
   build:
     name: 构建 ${{ matrix.name }}
-    needs: [gate, ci]
+    # 不等 CI：构建和 CI 并行跑，发布那一步再同时要求两者都通过，省掉串行等待的时间。
+    needs: gate
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -101,7 +108,7 @@ jobs:
 
   release:
     name: 发布到 GitHub Release
-    needs: build
+    needs: [ci, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

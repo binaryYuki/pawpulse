@@ -39,3 +39,5 @@ agent 到这里必须停下等人。完成后由人或 lead 在此打勾。
 - 2026-12-03：按用户决定重做健康判定（decisions D8）：就绪后端数 + `down_after`，probe 可选且默认只在失败时运行。release 加发布门禁（tag 在 main 上 + CI 全过），内存 requests 提到 32Mi。改动后未经独立复审。
 - 2026-12-03：强制要求后端配置 readinessProbe（decisions D9）：discover 拒绝纳管 + `--check`、运行时判 Down 与 `pawpulse_target_readiness_probe` 指标、`deploy/policy/` 准入策略（默认只警告，未在集群上验证）。
 - 2026-12-03：按用户决定改为发布二进制并新增宿主机部署（decisions D10）：`service` / `check` 子命令、首页 TUI、`TARGETS_FILE`、安装脚本、只读 kubeconfig。版本 0.2.0，`cargo test` 145 通过。宿主机流程已在 k3s 容器 + systemd 容器里跑通，新的 release 工作流未在 GitHub 上跑过。改动经过一轮独立审查并已修复其发现。
+- 2026-12-04：`discover` 在 k3s 节点上找不到 kubeconfig 的问题修复（自动查找 + `--kubeconfig`，`-o` 误指向别的文件时拒绝覆盖）；release 工作流在 Release 已存在时改为补传。
+- 2026-12-04：按用户决定新增 Web 管理面板与 `pawpulse tunnel`（decisions D11）。版本 0.3.0。`token` 模式未用真实 Cloudflare 账号验证。

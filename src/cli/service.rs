@@ -228,17 +228,22 @@ pub fn parse_systemctl_show(text: &str) -> DaemonStatus {
     }
 }
 
-fn has_systemd() -> bool {
+pub(crate) fn has_systemd() -> bool {
     cfg!(target_os = "linux") && Path::new("/run/systemd/system").exists()
 }
 
-/// 查询当前状态。会执行 `systemctl`，阻塞，别在异步任务里直接调。
+/// 查询守护进程当前状态。会执行 `systemctl`，阻塞，别在异步任务里直接调。
 pub fn daemon_status() -> DaemonStatus {
+    unit_status(UNIT_NAME)
+}
+
+/// 任意单元的状态（面板和 tunnel 的单元也用它）。
+pub fn unit_status(unit: &str) -> DaemonStatus {
     if !has_systemd() {
         return DaemonStatus::Unsupported;
     }
     let out = Command::new("systemctl")
-        .args(["show", UNIT_NAME, "--no-pager"])
+        .args(["show", unit, "--no-pager"])
         .args(["-p", "LoadState", "-p", "ActiveState"])
         .args(["-p", "ActiveEnterTimestamp"])
         .output();
@@ -248,11 +253,28 @@ pub fn daemon_status() -> DaemonStatus {
     }
 }
 
+/// 执行 systemctl 并把 stderr 收回来，而不是打到终端：给没有终端的调用方（面板）用。
+pub(crate) fn systemctl_captured(args: &[&str]) -> Result<(), String> {
+    if !has_systemd() {
+        return Err("这台机器没有 systemd".into());
+    }
+    let out = Command::new("systemctl")
+        .args(args)
+        .output()
+        .map_err(|e| format!("无法执行 systemctl：{e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.lines().last().unwrap_or_default().trim();
+    Err(format!("systemctl {} 失败：{detail}", args.join(" ")))
+}
+
 // ---------------------------------------------------------------------------
 // 落盘与 systemctl
 // ---------------------------------------------------------------------------
 
-fn require_systemd() -> anyhow::Result<()> {
+pub(crate) fn require_systemd() -> anyhow::Result<()> {
     if !cfg!(target_os = "linux") {
         bail!(
             "守护进程只支持 Linux + systemd（当前系统是 {}）。\n\
@@ -267,7 +289,7 @@ fn require_systemd() -> anyhow::Result<()> {
 }
 
 /// 给权限错误补上"请用 sudo"的提示。
-fn privileged<T>(result: std::io::Result<T>, what: &str) -> anyhow::Result<T> {
+pub(crate) fn privileged<T>(result: std::io::Result<T>, what: &str) -> anyhow::Result<T> {
     result.map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             anyhow::anyhow!("{what}：权限不足，请用 sudo 运行")
@@ -277,7 +299,7 @@ fn privileged<T>(result: std::io::Result<T>, what: &str) -> anyhow::Result<T> {
     })
 }
 
-fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -291,7 +313,7 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 /// 先写临时文件再 rename，避免留下写了一半的文件；权限在内容写入前就收紧。
-fn write_file(path: &Path, content: &str, mode: u32) -> anyhow::Result<()> {
+pub(crate) fn write_file(path: &Path, content: &str, mode: u32) -> anyhow::Result<()> {
     let what = format!("写入 {}", path.display());
     let tmp = path.with_extension("pawpulse-tmp");
     let write = || -> std::io::Result<()> {
@@ -334,7 +356,7 @@ fn write_if_absent(path: &Path, content: &str, mode: u32) -> anyhow::Result<bool
 }
 
 /// 把当前可执行文件装到 [`BIN_PATH`]。已经是它自己时不动。
-fn install_binary() -> anyhow::Result<bool> {
+pub(crate) fn install_binary() -> anyhow::Result<bool> {
     let current = std::env::current_exe().context("无法确定当前可执行文件的路径")?;
     let current = current.canonicalize().unwrap_or(current);
     let dest = Path::new(BIN_PATH);
@@ -355,7 +377,7 @@ fn install_binary() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn systemctl(args: &[&str]) -> anyhow::Result<()> {
+pub(crate) fn systemctl(args: &[&str]) -> anyhow::Result<()> {
     let status = Command::new("systemctl")
         .args(args)
         .status()
@@ -480,6 +502,8 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
         systemctl(&["restart", UNIT_NAME])?;
         style::ok(&format!("{UNIT_NAME} 已启动，并设为开机自启"));
     }
+    // 升级时面板如果开着，也要换上新二进制；没开就不动它。
+    let _ = systemctl_captured(&["try-restart", host::PANEL_UNIT]);
 
     eprintln!();
     eprintln!("{}", style::bold("接下来"));
@@ -493,6 +517,8 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
 
 fn uninstall(purge: bool) -> anyhow::Result<()> {
     require_systemd()?;
+    // 监控都卸了，就不该再留一个挂在公网上的管理面板。
+    crate::cli::tunnel::remove(false, true)?;
     style::step("移除 systemd 服务");
     if Path::new(UNIT_PATH).exists() {
         // 服务本来就没在跑时 disable --now 也可能报错，所以不看它的返回值，而是直接确认
@@ -558,9 +584,13 @@ pub fn status() -> anyhow::Result<()> {
 }
 
 pub fn logs(lines: u32, follow: bool) -> anyhow::Result<()> {
+    unit_logs(UNIT_NAME, lines, follow)
+}
+
+pub(crate) fn unit_logs(unit: &str, lines: u32, follow: bool) -> anyhow::Result<()> {
     let mut args = vec![
         "-u".to_owned(),
-        UNIT_NAME.to_owned(),
+        unit.to_owned(),
         "-n".to_owned(),
         lines.to_string(),
     ];

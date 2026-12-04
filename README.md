@@ -65,6 +65,8 @@ sudo pawpulse check
 
 完整步骤（只读 kubeconfig、多节点分发配置、升级与卸载）见 **[宿主机部署教程](docs/host.zh-CN.md)**。
 
+不想每次都 SSH 上去改配置的话，可以打开 **[Web 管理面板](docs/panel.zh-CN.md)**：`sudo pawpulse tunnel`。
+
 ### 用 DaemonSet 部署
 
 需要自己构建并推送镜像，清单在 `deploy/`，流程见 **[DaemonSet 部署教程](docs/deploy.zh-CN.md)**。
@@ -79,6 +81,8 @@ sudo pawpulse check
 | `pawpulse service install` | 安装为 systemd 服务并启动（可重复执行，用于升级；已有配置保留） |
 | `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | 守护进程的日常管理 |
 | `pawpulse run` | 前台运行 agent，守护进程和 DaemonSet 执行的就是它 |
+| `pawpulse tunnel` | 用 Cloudflare Tunnel 把 Web 管理面板放到公网（向导）；`on` / `off` / `status` / `token` / `logs` 管理它 |
+| `pawpulse panel` | 运行 Web 管理面板（只监听本机，通常由 `tunnel` 配好的 systemd 单元启动） |
 
 `discover` 的常用写法：
 
@@ -190,6 +194,7 @@ systemd 部署时写在 `/etc/pawpulse/pawpulse.env`，改完执行 `sudo pawpul
 - DaemonSet：容器以非 root（UID 65532）运行，根文件系统只读，丢弃全部 capabilities，不使用 hostNetwork，不监听任何端口。
 - systemd：以 root 运行（节点上的 kubeconfig 通常只有 root 能读），但去掉了全部 capabilities，文件系统只读，不监听任何端口；`systemd-analyze security` 评分 3.5（OK）。不想给管理员 kubeconfig 时用 `deploy/host/rbac.yaml` 生成只读的。
 - 心跳 URL 和 token 不会出现在日志里。
+- Web 管理面板（可选）：只监听回环地址，经 Cloudflare Tunnel 或 SSH 转发访问；用命令行签发的一次性 token 登录。它是独立的 systemd 单元，不影响监控守护进程的加固。详见[面板文档](docs/panel.zh-CN.md#安全)。
 
 ## 开发
 
@@ -201,12 +206,22 @@ cargo test
 
 测试不需要集群，也不访问外网。发布：把 `Cargo.toml` 的版本号改成 `X.Y.Z`，合并进 `main` 后给该提交打 `vX.Y.Z` tag。`release.yml` 会确认 tag 在 `main` 上、与版本号一致并重跑完整 CI，全部通过后构建各平台二进制，连同 `SHA256SUMS` 和 `install.sh` 发布到 GitHub Release，不需要配置任何密钥。容器镜像是可选的：只有设置了仓库变量 `IMAGE_REPOSITORY`（以及仓库凭据）才会构建推送。
 
+面板前端在 `web/`（React + TanStack Router / Query）。构建产物 `web/dist` 提交在仓库里并编进二进制，所以 `cargo build` 和日常 CI 都不需要 Node；只有改了 `web/` 才需要：
+
+```sh
+cd web && npm ci
+npm run dev:mock   # 不起后端，用假数据看界面
+npm run build      # 改完必须重新构建并提交 dist，web.yml 会检查两者一致
+```
+
 ```
 src/
   cli/home.rs        首页（不带子命令时的全屏界面）
   cli/discover.rs    discover 子命令
   cli/check.rs       check 子命令
   cli/service.rs     service 子命令（systemd）
+  cli/tunnel.rs      tunnel 子命令（cloudflared 与面板的 systemd 单元）
+  panel/             Web 管理面板：HTTP 接口、登录与会话
   host.rs            宿主机部署的约定路径、环境文件
   discovery/         watch 集群，生成每个 Service 的本节点视图
   collect/           HTTP/TCP 探测、节点指标
