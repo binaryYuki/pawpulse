@@ -46,6 +46,10 @@ pub struct DiscoverArgs {
     /// 新增条目默认使用的 sink
     #[arg(long, value_delimiter = ',', default_value = "betterstack", value_parser = parse_sink)]
     pub sinks: Vec<SinkKind>,
+    /// 访问集群用的 kubeconfig。缺省依次尝试 KUBECONFIG、守护进程的环境文件、~/.kube/config、
+    /// k3s / rke2 / kubeadm / microk8s 的管理员 kubeconfig
+    #[arg(long)]
+    pub kubeconfig: Option<PathBuf>,
     /// 等待集群首次同步的超时秒数
     #[arg(long, default_value_t = 30)]
     pub sync_timeout: u64,
@@ -324,9 +328,20 @@ fn load_existing(path: &Path) -> anyhow::Result<Vec<Target>> {
 }
 
 pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
-    let client = kube::Client::try_default()
-        .await
-        .context("无法从 kubeconfig 建立连接")?;
+    // 输出文件会被整个覆盖。把 -o 指到 kubeconfig 这类别的文件上是很容易犯的错，
+    // 在连集群、弹出选择界面之前就拦住，而不是等到最后才因解析失败报错。
+    if args.output.exists() && !args.check && !args.dry_run {
+        load_existing(&args.output).with_context(|| {
+            format!(
+                "-o 指定的 {} 已经存在，但不是 targets 文件；-o 是要写入的输出文件（会被覆盖），\
+                 访问集群用的 kubeconfig 请用 --kubeconfig",
+                args.output.display()
+            )
+        })?;
+    }
+    let env = crate::host::HostEnv::load(Path::new(crate::host::ENV_FILE));
+    let kubeconfig = crate::host::find_kubeconfig(args.kubeconfig.as_deref(), &env);
+    let client = crate::host::kube_client(kubeconfig.as_deref()).await?;
     let mut rx = crate::discovery::spawn_discovery(client, None);
     let snapshot = tokio::time::timeout(Duration::from_secs(args.sync_timeout), async {
         loop {

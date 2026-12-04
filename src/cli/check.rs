@@ -243,6 +243,8 @@ pub async fn run(args: CheckArgs) -> anyhow::Result<()> {
     }
     if let Some(p) = args.kubeconfig {
         settings.kubeconfig = Some(p);
+    } else if settings.kubeconfig.is_none() {
+        settings.kubeconfig = host::find_kubeconfig(None, &settings.env);
     }
     let mut items = Vec::new();
     let mut emit = |item: Item| {
