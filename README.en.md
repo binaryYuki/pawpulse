@@ -6,18 +6,18 @@ PawPulse is a lightweight monitoring agent that runs on every Kubernetes node (w
 
 The problem it solves: external uptime checks only see your ingress. They can't tell you that a Service has no usable backend on a particular node. PawPulse looks from inside the cluster, and you don't need to run a Prometheus stack for it.
 
-> **Status**: all unit tests pass, and the full host deployment flow has been run end to end in a "k3s container + systemd container" setup against a fake heartbeat receiver. PawPulse has not yet run on a production cluster and has not sent a real request to Better Stack or Pulsetic; the DaemonSet manifests have never been applied to a cluster. Go through the verification steps in the deployment guides before relying on it.
+> **Status**: In Production
 
 ## How it works
 
 ```
 pawpulse discover                        pawpulse run (one per node)
-┌──────────────────────────┐          ┌─────────────────────────────────────┐
-│ reads Services            │          │ watches Service / EndpointSlice / Pod│
-│ you tick what to monitor  │  ──────▶ │ every 15s: count ready local backends│
-│ writes a targets ConfigMap│  gitops  │ Up → heartbeat   Down → /fail+reason │
-└──────────────────────────┘          │ metrics → Better Stack               │
-                                      └─────────────────────────────────────┘
+┌────────────────────────────┐          ┌───────────────────────────────────────┐
+│ reads Services             │          │ watches Service / EndpointSlice / Pod │
+│ you tick what to monitor   │  ──────▶ │ every 15s: count ready local backends │
+│ writes a targets ConfigMap │  gitops  │ Up → heartbeat   Down → /fail+reason  │
+└────────────────────────────┘          │ metrics → Better Stack                │
+                                        └───────────────────────────────────────┘
 ```
 
 1. **Discover**: run `pawpulse discover`. It lists Services using a kubeconfig, you tick the ones to monitor, and it writes a targets file. It only reads the cluster and only writes a local file.

@@ -1,12 +1,15 @@
 # PawPulse
 
+<img width="2876" height="1950" alt="image" src="https://github.com/user-attachments/assets/a9e4142a-f43a-4038-939e-7302201ddaa3" />
+
+
 [English](README.en.md) | 简体中文
 
 PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，单个静态二进制）。可以直接装在节点上由 systemd 管理，也可以用 DaemonSet 部署。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com) 和 [Pulsetic](https://pulsetic.com)。
 
 它解决的问题：外部拨测只能看到入口，看不到集群内部某个 Service 在某个节点上已经没有可用后端。PawPulse 从集群内部看，并且不需要在集群里再部署一套 Prometheus。
 
-> **状态**：单元测试全部通过；宿主机部署的完整流程在"k3s 容器 + systemd 容器"里对着假的心跳接收端跑通过。还没有在生产集群上运行过，也没有向 Better Stack / Pulsetic 发过真实请求；DaemonSet 清单没有在集群上 apply 过。上线前请按部署教程的验证步骤逐项确认。
+> **状态**：production
 
 ## 工作方式
 
