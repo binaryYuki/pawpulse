@@ -1,28 +1,23 @@
 import { lang, setLang, t } from '../i18n';
 import type { Lang } from '../i18n';
+import { Segmented } from './ui/form';
 
-// "中文" 用转义写出，让源码里的中文只出现在 t() 的第二个参数中。
-const OPTIONS: ReadonlyArray<{ value: Lang; label: string; htmlLang: string }> = [
-  { value: 'en', label: 'English', htmlLang: 'en' },
-  { value: 'cn', label: '中文', htmlLang: 'zh-CN' },
+// "中文" 是语言自己的名字，两种界面语言下都这样显示。
+const OPTIONS: ReadonlyArray<{ value: Lang; label: string; lang: string }> = [
+  { value: 'en', label: 'English', lang: 'en' },
+  { value: 'cn', label: '中文', lang: 'zh-CN' },
 ];
 
-export function LangSwitch() {
+export function LangSwitch({ className }: { className?: string }) {
   const cur = lang();
   return (
-    <div className="seg seg-lang" role="group" aria-label={t('Language', '语言')}>
-      {OPTIONS.map((o) => (
-        <button
-          key={o.value}
-          type="button"
-          className="seg-btn"
-          lang={o.htmlLang}
-          aria-pressed={cur === o.value}
-          onClick={() => { if (cur !== o.value) setLang(o.value); }}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <Segmented
+      size="sm"
+      className={className}
+      aria-label={t('Language', '语言')}
+      value={cur}
+      onValueChange={(v) => { if (v !== cur) setLang(v); }}
+      options={OPTIONS}
+    />
   );
 }

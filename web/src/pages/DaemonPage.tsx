@@ -1,12 +1,17 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { CircleArrowUp, Play, RefreshCw, RotateCw, ScrollText, Server, Square } from 'lucide-react';
 import { api } from '../api/client';
 import type { DaemonAction, LogUnit } from '../api/types';
 import { t } from '../i18n';
 import { UnitBadge } from '../components/Badge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { LogViewer } from '../components/LogViewer';
-import { ErrorBox, KV, Loading, PageHead } from '../components/Page';
+import { Dash, ErrorBox, KV, KVList, Loading, Mono, Notice, PageHead, Spinner } from '../components/Page';
+import { Badge } from '../components/ui/badge';
+import { Button } from '../components/ui/button';
+import { Card, CardHeader } from '../components/ui/card';
+import { Segmented } from '../components/ui/form';
 import { useOverview } from '../hooks';
 import { pushToast } from '../store';
 
@@ -15,6 +20,13 @@ const actionDone = (): Record<DaemonAction, string> => ({
   stop: t('Daemon stopped', '已停止守护进程'),
   restart: t('Daemon restarted', '已重启守护进程'),
 });
+
+const logUnits = (): ReadonlyArray<{ value: LogUnit; label: string }> => [
+  { value: 'daemon', label: t('Daemon', '守护进程') },
+  { value: 'tunnel', label: 'Tunnel' },
+  { value: 'panel', label: t('Panel', '面板') },
+  { value: 'upgrade', label: t('Upgrade', '升级') },
+];
 
 export function DaemonPage() {
   const qc = useQueryClient();
@@ -40,44 +52,55 @@ export function DaemonPage() {
       <PageHead title={t('Daemon', '守护进程')} desc={t('Manage the pawpulse daemon (systemd service) and watch live logs.', '管理 pawpulse 守护进程（systemd 服务）并查看实时日志。')} />
       {q.isPending && <Loading />}
       {q.isError && !q.data && <ErrorBox error={q.error} onRetry={() => void q.refetch()} />}
-      {d && (
-        <section className="card" aria-labelledby="h-state">
-          <h2 id="h-state">{t('Status', '状态')}</h2>
-          <div className="card-status">
-            <UnitBadge state={d.state} />
-          </div>
-          <dl className="kvs">
-            <KV k={t('Details', '详情')}>{d.detail ? <span className="mono">{d.detail}</span> : <span className="dim">—</span>}</KV>
-            <KV k={t('Version', '版本')}><span className="mono">{q.data?.version}</span></KV>
-          </dl>
-          {!installed && <p className="small warn"><span aria-hidden="true">! </span>{state === 'unsupported' ? t('This system does not support managing the daemon with systemd.', '当前系统不支持用 systemd 管理守护进程。') : t('The daemon is not installed as a system service, so it cannot be controlled here.', '守护进程尚未安装为系统服务，无法在这里控制。')}</p>}
-          <div className="btn-row">
-            <button type="button" className="btn" disabled={!installed || act.isPending || state === 'active'} onClick={() => act.mutate('start')}>
-              {t('Start', '启动')}
-            </button>
-            <button type="button" className="btn" disabled={!installed || act.isPending || state !== 'active'} onClick={() => setConfirm('stop')}>
-              {t('Stop', '停止')}
-            </button>
-            <button type="button" className="btn" disabled={!installed || act.isPending} onClick={() => setConfirm('restart')}>
-              {t('Restart', '重启')}
-            </button>
-            {act.isPending && !confirm && <span className="muted small">{t('Working…', '执行中…')}</span>}
-          </div>
-        </section>
-      )}
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        {d && (
+          <Card aria-labelledby="h-state">
+            <CardHeader id="h-state" icon={<Server aria-hidden="true" />} title={t('Status', '状态')}>
+              <UnitBadge state={d.state} />
+            </CardHeader>
+            <KVList>
+              <KV k={t('Details', '详情')}>{d.detail ? <Mono>{d.detail}</Mono> : <Dash />}</KV>
+              <KV k={t('Version', '版本')}><Mono>{q.data?.version}</Mono></KV>
+            </KVList>
+            {!installed && (
+              <Notice tone="warn">
+                {state === 'unsupported'
+                  ? t('This system does not support managing the daemon with systemd.', '当前系统不支持用 systemd 管理守护进程。')
+                  : t('The daemon is not installed as a system service, so it cannot be controlled here.', '守护进程尚未安装为系统服务，无法在这里控制。')}
+              </Notice>
+            )}
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <Button disabled={!installed || act.isPending || state === 'active'} onClick={() => act.mutate('start')}>
+                <Play aria-hidden="true" />
+                {t('Start', '启动')}
+              </Button>
+              <Button disabled={!installed || act.isPending || state !== 'active'} onClick={() => setConfirm('stop')}>
+                <Square aria-hidden="true" />
+                {t('Stop', '停止')}
+              </Button>
+              <Button disabled={!installed || act.isPending} onClick={() => setConfirm('restart')}>
+                <RotateCw aria-hidden="true" />
+                {t('Restart', '重启')}
+              </Button>
+              {act.isPending && !confirm && (
+                <span className="inline-flex items-center gap-1.5 text-[12.5px] text-fg-2" role="status">
+                  <Spinner className="size-3.5" />
+                  {t('Working…', '执行中…')}
+                </span>
+              )}
+            </div>
+          </Card>
+        )}
+        <UpgradeCard onShowLogs={() => setUnit('upgrade')} />
+      </div>
 
-      <UpgradeCard onShowLogs={() => setUnit('upgrade')} />
-
-      <section aria-labelledby="h-logs">
-        <div className="section-head">
-          <h2 id="h-logs">{t('Live logs', '实时日志')}</h2>
-          <div className="seg" role="group" aria-label={t('Log source', '日志来源')}>
-            {(['daemon', 'tunnel', 'panel', 'upgrade'] as const).map((u) => (
-              <button key={u} type="button" className="seg-btn" aria-pressed={unit === u} onClick={() => setUnit(u)}>
-                {u === 'daemon' ? t('Daemon', '守护进程') : u === 'tunnel' ? 'Tunnel' : u === 'panel' ? t('Panel', '面板') : t('Upgrade', '升级')}
-              </button>
-            ))}
-          </div>
+      <section aria-labelledby="h-logs" className="mt-1 flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="h-logs" className="flex items-center gap-2 text-[15px] font-semibold">
+            <ScrollText className="size-4 text-dim" aria-hidden="true" />
+            {t('Live logs', '实时日志')}
+          </h2>
+          <Segmented aria-label={t('Log source', '日志来源')} value={unit} onValueChange={setUnit} options={logUnits()} />
         </div>
         <LogViewer key={unit} unit={unit} />
       </section>
@@ -142,30 +165,39 @@ function UpgradeCard({ onShowLogs }: { onShowLogs: () => void }) {
   }, [done, failed, u, qc]);
 
   const running = from !== null || u?.state === 'running';
+  const upToDate = u !== undefined && !u.error && !u.available && !running && u.latest !== null;
   return (
-    <section className="card" aria-labelledby="h-upgrade">
-      <h2 id="h-upgrade">{t('Version', '版本')}</h2>
-      <dl className="kvs">
-        <KV k={t('Current', '当前')}><span className="mono">{u ? `v${u.current}` : '…'}</span></KV>
+    <Card aria-labelledby="h-upgrade">
+      <CardHeader id="h-upgrade" icon={<CircleArrowUp aria-hidden="true" />} title={t('Version', '版本')}>
+        {running ? (
+          <Badge tone="info"><Spinner className="size-3.5 text-info" />{t('Upgrading…', '升级中…')}</Badge>
+        ) : u?.available ? (
+          <Badge tone="info">{t('Update available', '有新版本')}</Badge>
+        ) : upToDate ? (
+          <Badge tone="ok">{t('Up to date', '已是最新')}</Badge>
+        ) : null}
+      </CardHeader>
+      <KVList>
+        <KV k={t('Current', '当前')}><Mono>{u ? `v${u.current}` : '…'}</Mono></KV>
         <KV k={t('Latest release', '最新发布')}>
-          {u?.latest ? <span className="mono">{u.latest}</span> : <span className="dim">{q.isPending ? t('Checking…', '查询中…') : '—'}</span>}
+          {u?.latest ? <Mono>{u.latest}</Mono> : q.isPending ? <span className="text-dim">{t('Checking…', '查询中…')}</span> : <Dash />}
         </KV>
-      </dl>
-      {u?.error && <p className="small warn"><span aria-hidden="true">! </span>{u.error}</p>}
+      </KVList>
+      {u?.error && <Notice tone="warn">{u.error}</Notice>}
       {u?.state === 'failed' && !running && (
-        <p className="small err">
-          <span aria-hidden="true">✗ </span>{t('The last upgrade failed; the version did not change.', '上一次升级失败，版本没有变化。')}
-          <button type="button" className="btn btn-sm" onClick={onShowLogs}>{t('View upgrade log', '查看升级日志')}</button>
-        </p>
+        <Notice tone="bad" action={<Button size="sm" className="text-fg" onClick={onShowLogs}>{t('View upgrade log', '查看升级日志')}</Button>}>
+          {t('The last upgrade failed; the version did not change.', '上一次升级失败，版本没有变化。')}
+        </Notice>
       )}
-      {u && !u.error && !u.available && !running && u.latest && <p className="small muted">{t('You are on the latest version.', '已经是最新版本。')}</p>}
-      <div className="btn-row">
-        <button type="button" className="btn btn-primary" disabled={!u?.available || running || start.isPending} onClick={() => setConfirm(true)}>
+      <div className="mt-1 flex flex-wrap items-center gap-2">
+        <Button variant="primary" disabled={!u?.available || running || start.isPending} onClick={() => setConfirm(true)}>
+          <CircleArrowUp aria-hidden="true" />
           {running ? t('Upgrading…', '升级中…') : t('Upgrade', '升级版本')}
-        </button>
-        <button type="button" className="btn" disabled={q.isFetching || running} onClick={() => void q.refetch()}>
+        </Button>
+        <Button disabled={q.isFetching || running} onClick={() => void q.refetch()}>
+          <RefreshCw className={q.isFetching && !running ? 'animate-spin' : undefined} aria-hidden="true" />
           {t('Check for updates', '检查更新')}
-        </button>
+        </Button>
       </div>
       <ConfirmDialog
         open={confirm}
@@ -179,6 +211,6 @@ function UpgradeCard({ onShowLogs }: { onShowLogs: () => void }) {
           {t(`This downloads ${u?.latest ? u.latest : 'the latest version'} and verifies its SHA-256, replaces the current v${u?.current}, then restarts the daemon and the panel. Heartbeats are briefly interrupted during the restart and you will need to sign in again. Upgrade now?`, `将下载${u?.latest ? ` ${u.latest} ` : '最新版本'}并校验 SHA-256，替换当前的 v${u?.current}，然后重启守护进程和面板。 重启期间心跳会短暂中断，面板需要重新登录。确定升级吗？`)}
         </p>
       </ConfirmDialog>
-    </section>
+    </Card>
   );
 }
