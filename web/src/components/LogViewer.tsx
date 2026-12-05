@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { LogUnit } from '../api/types';
+import { ArrowDownToLine } from 'lucide-react';
 import { t } from '../i18n';
+import { cn } from '../lib/cn';
+import { Dot } from './ui/badge';
+import { Button } from './ui/button';
 
 const MAX_LINES = 2000;
 const POLL_MS = 2000;
 
 function levelClass(line: string): string {
-  if (/\b(ERROR|FATAL|panic)\b/i.test(line)) return 'log-err';
-  if (/\bWARN(ING)?\b/i.test(line)) return 'log-warn';
+  if (/\b(ERROR|FATAL|panic)\b/i.test(line)) return 'text-bad';
+  if (/\bWARN(ING)?\b/i.test(line)) return 'text-warn';
   return '';
 }
 
@@ -95,30 +99,38 @@ export function LogViewer({ unit }: { unit: LogUnit }) {
     setStick(true);
   }
 
+  const conn = error ? 'text-warn' : loaded ? 'text-ok' : 'text-info';
   return (
-    <div className="logview">
-      <div className="logview-bar small">
-        <span className={`conn ${error ? 'conn-retry' : loaded ? 'conn-live' : 'conn-connecting'}`}>
-          <span aria-hidden="true">{error ? '!' : loaded ? '●' : '…'}</span>
+    <div className="overflow-hidden rounded-xl border border-line bg-log-bg shadow-card">
+      <div className="flex min-h-11 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line bg-surface px-3 py-2 text-[12.5px]">
+        <span className={cn('inline-flex items-center gap-1.5 font-semibold', conn)}>
+          <Dot tone={error ? 'warn' : loaded ? 'ok' : 'info'} pulse={!error && loaded} />
           {error ? t('Read failed, retrying in 2s', '读取失败，2 秒后重试') : loaded ? t('Refreshes every 2s', '每 2 秒刷新') : t('Loading…', '加载中…')}
         </span>
-        <span className="muted">{t(`${lines.length} lines (last ${MAX_LINES} kept)`, `${lines.length} 行（最多保留 ${MAX_LINES}）`)}</span>
+        <span className="text-fg-2">{t(`${lines.length} lines (last ${MAX_LINES} kept)`, `${lines.length} 行（最多保留 ${MAX_LINES}）`)}</span>
         {!stick && (
-          <button type="button" className="btn btn-sm" onClick={jumpBottom}>
+          <Button size="sm" className="ml-auto" onClick={jumpBottom}>
+            <ArrowDownToLine aria-hidden="true" />
             {t('Auto-scroll paused · Jump to bottom', '已暂停自动滚动 · 回到底部')}
-          </button>
+          </Button>
         )}
       </div>
       {error && (
-        <div className="log-error" role="alert">
-          <span aria-hidden="true">✗ </span>
+        <div className="border-b border-line bg-bad/8 px-3 py-1.5 text-[12.5px] text-bad" role="alert">
           {error}
         </div>
       )}
-      <div ref={boxRef} className="logbox mono" onScroll={onScroll} role="log" aria-label={t(`${unit} logs`, `${unit} 日志`)} tabIndex={0}>
-        {lines.length === 0 && <div className="log-empty">{loaded ? t('No logs yet', '暂无日志') : t('Waiting for logs…', '等待日志…')}</div>}
+      <div
+        ref={boxRef}
+        className="h-[440px] max-h-[60vh] overflow-auto px-3 py-2 font-mono text-xs leading-[1.6] text-log-fg"
+        onScroll={onScroll}
+        role="log"
+        aria-label={t(`${unit} logs`, `${unit} 日志`)}
+        tabIndex={0}
+      >
+        {lines.length === 0 && <div className="text-dim">{loaded ? t('No logs yet', '暂无日志') : t('Waiting for logs…', '等待日志…')}</div>}
         {lines.map((l, i) => (
-          <div key={i} className={`log-line ${levelClass(l)}`}>{l}</div>
+          <div key={i} className={cn('break-words whitespace-pre-wrap [overflow-wrap:anywhere]', levelClass(l))}>{l}</div>
         ))}
       </div>
     </div>

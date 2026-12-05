@@ -1,0 +1,129 @@
+@import 'tailwindcss';
+
+/* 设计变量：默认深色，跟随系统切到浅色。Tailwind 的颜色全部映射到这些变量，
+   所以组件里不需要写 dark: 前缀。 */
+:root {
+  --brand: rgb(255, 138, 101);
+  --pink: rgb(240, 98, 146);
+  --violet: rgb(149, 117, 205);
+  --ok: rgb(126, 211, 133);
+  --warn: rgb(240, 198, 116);
+  --bad: rgb(240, 113, 120);
+  --info: rgb(130, 170, 255);
+
+  --bg: #0b0d12;
+  --sidebar: #0f1218;
+  --surface: #151922;
+  --surface-2: #1c212d;
+  --line: #242a38;
+  --line-2: #333b4f;
+  --fg: #e7e9f0;
+  --fg-2: #a9afbf;
+  --dim: #7d8497;
+  --on-brand: #1a0f0b;
+  --log-bg: #090b10;
+  --log-fg: #cdd2de;
+  --overlay: rgba(4, 6, 10, 0.66);
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-pop: 0 18px 50px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --brand: rgb(224, 98, 58);
+    --pink: rgb(214, 59, 112);
+    --violet: rgb(112, 80, 178);
+    --ok: rgb(30, 135, 60);
+    --warn: rgb(166, 112, 8);
+    --bad: rgb(205, 52, 62);
+    --info: rgb(40, 100, 220);
+
+    --bg: #f5f6f9;
+    --sidebar: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #eff1f6;
+    --line: #e1e5ee;
+    --line-2: #c9cfdd;
+    --fg: #1a1e2a;
+    --fg-2: #525a6e;
+    --dim: #6b7286;
+    --on-brand: #ffffff;
+    --log-bg: #fbfbfd;
+    --log-fg: #2a3040;
+    --overlay: rgba(20, 26, 40, 0.4);
+    --shadow-card: 0 1px 2px rgba(20, 30, 60, 0.06);
+    --shadow-pop: 0 18px 50px rgba(20, 30, 60, 0.2);
+    color-scheme: light;
+  }
+}
+
+@theme inline {
+  --color-brand: var(--brand);
+  --color-pink: var(--pink);
+  --color-violet: var(--violet);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-info: var(--info);
+  --color-bg: var(--bg);
+  --color-sidebar: var(--sidebar);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-line-2: var(--line-2);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-dim: var(--dim);
+  --color-on-brand: var(--on-brand);
+  --color-log-bg: var(--log-bg);
+  --color-log-fg: var(--log-fg);
+  --color-overlay: var(--overlay);
+  --shadow-card: var(--shadow-card);
+  --shadow-pop: var(--shadow-pop);
+  --font-sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --animate-pop-in: pop-in 0.16s ease-out;
+  --animate-fade-in: fade-in 0.16s ease-out;
+  --animate-toast-in: toast-in 0.2s ease-out;
+}
+
+@keyframes pop-in { from { opacity: 0; transform: translateY(4px) scale(0.98); } }
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
+
+@layer base {
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--info); text-underline-offset: 2px; }
+  a:hover { text-decoration: underline; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 1px 6px;
+  }
+  :focus-visible { outline: 2px solid var(--info); outline-offset: 2px; }
+  button:not(:disabled), [role='checkbox']:not(:disabled), [role='combobox']:not(:disabled) { cursor: pointer; }
+}
+
+@utility brand-gradient {
+  background-image: linear-gradient(135deg, var(--brand), var(--pink) 55%, var(--violet));
+}
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}

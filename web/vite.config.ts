@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { defineConfig, type Plugin, type PluginOption } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
   version: string;
@@ -21,7 +22,7 @@ function assetVersion(): Plugin {
 }
 
 export default defineConfig(async ({ mode }) => {
-  const plugins: PluginOption[] = [react(), assetVersion()];
+  const plugins: PluginOption[] = [react(), tailwindcss(), assetVersion()];
   if (mode === 'mock') {
     // 动态导入：mock 代码只在 dev:mock 时加载，绝不进入生产构建。
     const { mockApi } = await import('./mock/plugin.ts');
