@@ -32,6 +32,7 @@ use crate::model::{
     ServiceRef, ServiceView, SinkKind, Snapshot, Target,
 };
 use crate::state::availability_from;
+use crate::{t, tf};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(20);
@@ -392,7 +393,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             theme.dim(),
         ),
     ]);
-    let tagline = Line::styled("集群内服务探测与心跳 agent", theme.dim());
+    let tagline = Line::styled(
+        t!(
+            "In-cluster probe & heartbeat agent",
+            "集群内服务探测与心跳 agent"
+        ),
+        theme.dim(),
+    );
     let pulse = pulse_line(theme, 28, app.tick);
     frame.render_widget(
         Paragraph::new(vec![version, tagline, pulse]).alignment(Alignment::Right),
@@ -422,7 +429,10 @@ fn pad(text: &str, width: usize) -> String {
 
 /// `标签  值` 形式的一行。
 fn field<'a>(theme: &Theme, label: &'a str, value: Span<'a>) -> Line<'a> {
-    Line::from(vec![Span::styled(pad(label, 9), theme.dim()), value])
+    Line::from(vec![
+        Span::styled(pad(label, t!(12, 9)), theme.dim()),
+        value,
+    ])
 }
 
 fn spinner(tick: u64) -> &'static str {
@@ -437,42 +447,64 @@ fn render_cards(frame: &mut Frame, app: &App, area: Rect) {
     // ---- 守护进程 ----
     let (state, hint): (Span, String) = match &app.daemon {
         None => (
-            Span::styled(format!("{} 查询中", spinner(app.tick)), theme.dim()),
+            Span::styled(
+                tf!("{} checking", "{} 查询中", spinner(app.tick)),
+                theme.dim(),
+            ),
             String::new(),
         ),
         Some(DaemonStatus::Active { since }) => (
-            Span::styled("● 运行中", theme.green().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                t!("● running", "● 运行中"),
+                theme.green().add_modifier(Modifier::BOLD),
+            ),
             since
                 .as_ref()
-                .map(|s| format!("自 {s}"))
+                .map(|s| tf!("since {s}", "自 {s}"))
                 .unwrap_or_default(),
         ),
         Some(DaemonStatus::Failed) => (
-            Span::styled("✗ 启动失败", theme.red().add_modifier(Modifier::BOLD)),
-            "按 l 查看日志".into(),
+            Span::styled(
+                t!("✗ failed to start", "✗ 启动失败"),
+                theme.red().add_modifier(Modifier::BOLD),
+            ),
+            t!("press l for logs", "按 l 查看日志").into(),
         ),
         Some(DaemonStatus::Inactive(s)) => (
-            Span::styled(format!("● 未运行（{s}）"), theme.yellow()),
+            Span::styled(
+                tf!("● not running ({s})", "● 未运行（{s}）"),
+                theme.yellow(),
+            ),
             "sudo pawpulse service start".into(),
         ),
         Some(DaemonStatus::NotInstalled) => (
-            Span::styled("○ 未安装", theme.yellow()),
+            Span::styled(t!("○ not installed", "○ 未安装"), theme.yellow()),
             "sudo pawpulse service install".into(),
         ),
         Some(DaemonStatus::Unsupported) => (
-            Span::styled("– 本机不运行守护进程", theme.dim()),
-            "守护进程装在集群节点上（Linux）".into(),
+            Span::styled(
+                t!("– no daemon on this machine", "– 本机不运行守护进程"),
+                theme.dim(),
+            ),
+            t!(
+                "runs on cluster nodes (Linux)",
+                "守护进程装在集群节点上（Linux）"
+            )
+            .into(),
         ),
     };
     let node = format!(
         "{} @ {}",
         app.settings.node_name.as_deref().unwrap_or("?"),
-        app.settings.cluster.as_deref().unwrap_or("未设置集群名")
+        app.settings
+            .cluster
+            .as_deref()
+            .unwrap_or(t!("cluster name not set", "未设置集群名"))
     );
     frame.render_widget(
         card(
             theme,
-            "守护进程",
+            t!("Daemon", "守护进程"),
             vec![
                 Line::from(state),
                 Line::styled(hint, theme.dim()),
@@ -484,9 +516,15 @@ fn render_cards(frame: &mut Frame, app: &App, area: Rect) {
 
     // ---- 配置 ----
     let targets = match &app.targets {
-        Loaded::Pending => Span::styled(format!("{} 读取中", spinner(app.tick)), theme.dim()),
-        Loaded::Ready(t) if t.is_empty() => Span::styled("0 个（按 d 选择）", theme.yellow()),
-        Loaded::Ready(t) => Span::styled(format!("{} 个", t.len()), theme.green()),
+        Loaded::Pending => Span::styled(
+            tf!("{} loading", "{} 读取中", spinner(app.tick)),
+            theme.dim(),
+        ),
+        Loaded::Ready(t) if t.is_empty() => Span::styled(
+            t!("0 (press d to select)", "0 个（按 d 选择）"),
+            theme.yellow(),
+        ),
+        Loaded::Ready(t) => Span::styled(tf!("{}", "{} 个", t.len()), theme.green()),
         Loaded::Absent => Span::styled("—", theme.dim()),
         Loaded::Failed(e) => Span::styled(format!("✗ {e}"), theme.red()),
     };
@@ -508,19 +546,25 @@ fn render_cards(frame: &mut Frame, app: &App, area: Rect) {
                 theme.red()
             };
             (
-                Span::styled(format!("{have}/{} 个 URL 已填", wanted.len()), style),
+                Span::styled(
+                    tf!("{have}/{} URLs set", "{have}/{} 个 URL 已填", wanted.len()),
+                    style,
+                ),
                 match hb.metrics() {
-                    Some(_) => Span::styled("已配置", theme.green()),
-                    None => Span::styled("未配置", theme.dim()),
+                    Some(_) => Span::styled(t!("configured", "已配置"), theme.green()),
+                    None => Span::styled(t!("not configured", "未配置"), theme.dim()),
                 },
             )
         }
         (Loaded::Pending, _) => (
-            Span::styled(format!("{} 读取中", spinner(app.tick)), theme.dim()),
+            Span::styled(
+                tf!("{} loading", "{} 读取中", spinner(app.tick)),
+                theme.dim(),
+            ),
             Span::styled("—", theme.dim()),
         ),
         (Loaded::Absent, _) => (
-            Span::styled("在集群的 Secret 里", theme.dim()),
+            Span::styled(t!("in cluster Secret", "在集群的 Secret 里"), theme.dim()),
             Span::styled("—", theme.dim()),
         ),
         (Loaded::Failed(e), _) => (
@@ -531,46 +575,62 @@ fn render_cards(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         card(
             theme,
-            "配置",
+            t!("Config", "配置"),
             vec![
                 field(theme, "targets", targets),
-                field(theme, "心跳", heartbeats),
-                field(theme, "指标", metrics),
+                field(theme, t!("heartbeats", "心跳"), heartbeats),
+                field(theme, t!("metrics", "指标"), metrics),
             ],
         ),
         b,
     );
 
     // ---- 集群 ----
-    let context = app.context.as_deref().unwrap_or("默认 kubeconfig");
+    let context = app
+        .context
+        .as_deref()
+        .unwrap_or(t!("default kubeconfig", "默认 kubeconfig"));
     let lines = match &app.cluster {
         Cluster::Connecting => vec![
-            Line::styled(format!("{} 连接中", spinner(app.tick)), theme.blue()),
+            Line::styled(
+                tf!("{} connecting", "{} 连接中", spinner(app.tick)),
+                theme.blue(),
+            ),
             Line::styled(context.to_owned(), theme.dim()),
         ],
         Cluster::Synced(snapshot) => {
             let pods: usize = snapshot.values().map(|v| v.local_pods.len()).sum();
             vec![
-                Line::styled("● 已连接", theme.green().add_modifier(Modifier::BOLD)),
+                Line::styled(
+                    t!("● connected", "● 已连接"),
+                    theme.green().add_modifier(Modifier::BOLD),
+                ),
                 Line::styled(context.to_owned(), theme.dim()),
                 Line::styled(
-                    format!("{} 个 Service · {pods} 个后端 Pod", snapshot.len()),
+                    tf!(
+                        "{} Services · {pods} backend Pods",
+                        "{} 个 Service · {pods} 个后端 Pod",
+                        snapshot.len()
+                    ),
                     theme.dim(),
                 ),
             ]
         }
         Cluster::Failed(e) => vec![
-            Line::styled("✗ 连不上集群", theme.red().add_modifier(Modifier::BOLD)),
+            Line::styled(
+                t!("✗ cannot reach the cluster", "✗ 连不上集群"),
+                theme.red().add_modifier(Modifier::BOLD),
+            ),
             Line::styled(e.clone(), theme.dim()),
             Line::styled(context.to_owned(), theme.dim()),
         ],
     };
-    frame.render_widget(card(theme, "集群", lines), c);
+    frame.render_widget(card(theme, t!("Cluster", "集群"), lines), c);
 }
 
 pub(crate) fn probe_text(target: &Target) -> String {
     match &target.probe {
-        None => "仅看就绪数".into(),
+        None => t!("ready count only", "仅看就绪数").into(),
         Some(spec) => probe_spec_text(spec),
     }
 }
@@ -578,8 +638,8 @@ pub(crate) fn probe_text(target: &Target) -> String {
 /// 缩到 0 时的上报策略，给人看的说法。
 pub(crate) fn scaled_to_zero_text(policy: ScaledToZero) -> &'static str {
     match policy {
-        ScaledToZero::Up => "上报正常",
-        ScaledToZero::Down => "上报异常",
+        ScaledToZero::Up => t!("reports healthy", "上报正常"),
+        ScaledToZero::Down => t!("reports unhealthy", "上报异常"),
     }
 }
 
@@ -597,7 +657,7 @@ pub(crate) fn probe_spec_text(spec: &ProbeSpec) -> String {
     };
     match spec.mode {
         ProbeMode::OnFailure => what,
-        ProbeMode::Always => format!("{what}（持续）"),
+        ProbeMode::Always => tf!("{what} (continuous)", "{what}（持续）"),
     }
 }
 
@@ -630,11 +690,18 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let heartbeats = app.heartbeats.ready();
 
     let title = Line::from(vec![
-        Span::styled(" 服务 ", theme.brand().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            t!(" Services ", " 服务 "),
+            theme.brand().add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             match (app.show_all, synced) {
-                (true, true) => format!("纳管 {monitored} · 全部 {} ", rows.len()),
-                _ => format!("纳管 {monitored} "),
+                (true, true) => tf!(
+                    "monitored {monitored} · all {} ",
+                    "纳管 {monitored} · 全部 {} ",
+                    rows.len()
+                ),
+                _ => tf!("monitored {monitored} ", "纳管 {monitored} "),
             },
             theme.dim(),
         ),
@@ -644,17 +711,34 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(theme.dim())
         .title(title)
-        .title_bottom(Line::styled(" 就绪数为全集群合计 ", theme.dim()).right_aligned());
+        .title_bottom(
+            Line::styled(
+                t!(
+                    " ready counts are cluster-wide totals ",
+                    " 就绪数为全集群合计 "
+                ),
+                theme.dim(),
+            )
+            .right_aligned(),
+        );
 
     if rows.is_empty() {
         let message = match (&app.cluster, &app.targets) {
             (Cluster::Connecting, _) | (_, Loaded::Pending) => {
-                format!("{} 正在读取…", spinner(app.tick))
+                tf!("{} loading…", "{} 正在读取…", spinner(app.tick))
             }
             (Cluster::Failed(_), _) => {
-                "连不上集群，也没有读到 targets。按 c 运行体检查看原因。".into()
+                t!(
+                    "Cannot reach the cluster, and no targets were read. Press c to run the preflight check for the cause.",
+                    "连不上集群，也没有读到 targets。按 c 运行体检查看原因。"
+                )
+                .into()
             }
-            _ => "还没有纳管任何服务。按 d 从集群里勾选。".into(),
+            _ => t!(
+                "No Services are monitored yet. Press d to pick some from the cluster.",
+                "还没有纳管任何服务。按 d 从集群里勾选。"
+            )
+            .into(),
         };
         frame.render_widget(
             Paragraph::new(Line::styled(message, theme.dim()))
@@ -674,7 +758,7 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         let (dot, mut notes): (Span, Vec<String>) = match (&row.view, avail) {
             (None, _) if synced => (
                 Span::styled("?", theme.red()),
-                vec!["集群里没有这个 Service".into()],
+                vec![t!("Service not in the cluster", "集群里没有这个 Service").into()],
             ),
             (None, _) => (Span::styled("·", theme.dim()), vec![]),
             (Some(v), Some(a)) if a.desired == 0 => {
@@ -682,28 +766,39 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 match (v.no_pods(), &row.target) {
                     (Some(NoPods::Idle), Some(t)) => (
                         Span::styled("○", theme.dim()),
-                        vec![format!(
+                        vec![tf!(
+                            "KEDA scaled to zero, {}",
                             "KEDA 已缩到 0，{}",
                             scaled_to_zero_text(t.scaled_to_zero)
                         )],
                     ),
-                    (Some(NoPods::Idle), None) => {
-                        (Span::styled("○", theme.dim()), vec!["KEDA 已缩到 0".into()])
-                    }
+                    (Some(NoPods::Idle), None) => (
+                        Span::styled("○", theme.dim()),
+                        vec![t!("KEDA scaled to zero", "KEDA 已缩到 0").into()],
+                    ),
                     (Some(NoPods::Fault(why)), _) => (
                         Span::styled("●", tone(theme.red())),
-                        vec![format!("没有后端 Pod：{why}")],
+                        vec![tf!("no backend Pods: {why}", "没有后端 Pod：{why}")],
                     ),
                     (_, Some(_)) => (
                         Span::styled("●", theme.red()),
-                        vec!["没有后端 Pod，不由 KEDA 伸缩，按异常".into()],
+                        vec![
+                            t!(
+                                "no backend Pods and not scaled by KEDA: unhealthy",
+                                "没有后端 Pod，不由 KEDA 伸缩，按异常"
+                            )
+                            .into(),
+                        ],
                     ),
-                    (_, None) => (Span::styled("○", theme.dim()), vec!["没有后端 Pod".into()]),
+                    (_, None) => (
+                        Span::styled("○", theme.dim()),
+                        vec![t!("no backend Pods", "没有后端 Pod").into()],
+                    ),
                 }
             }
             (Some(v), Some(_)) if !v.has_readiness_probe => (
                 Span::styled("✗", tone(theme.red())),
-                vec!["未配 readinessProbe".into()],
+                vec![t!("no readinessProbe", "未配 readinessProbe").into()],
             ),
             (Some(_), Some(a)) if a.ready == 0 => (Span::styled("●", tone(theme.red())), vec![]),
             (Some(_), Some(a)) if a.ready < a.desired => {
@@ -716,7 +811,7 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 notes.push("OOM".into());
             }
             if a.restarts > 0 {
-                notes.push(format!("重启 {}", a.restarts));
+                notes.push(tf!("restarts {}", "重启 {}", a.restarts));
             }
         }
         if let Some(t) = row
@@ -786,8 +881,15 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
         ])
     });
 
-    let header = Row::new(["", "SERVICE", "就绪", "工作负载", "上报", "备注"])
-        .style(theme.dim().add_modifier(Modifier::BOLD));
+    let header = Row::new([
+        "",
+        "SERVICE",
+        t!("READY", "就绪"),
+        t!("WORKLOAD", "工作负载"),
+        t!("SINKS", "上报"),
+        t!("NOTES", "备注"),
+    ])
+    .style(theme.dim().add_modifier(Modifier::BOLD));
     let table = Table::new(
         table_rows,
         [
@@ -813,21 +915,21 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
     let keys: [(&str, &str); 8] = [
-        ("↑↓", "移动"),
+        ("↑↓", t!("move", "移动")),
         (
             "Tab",
             if app.show_all {
-                "只看纳管"
+                t!("monitored only", "只看纳管")
             } else {
-                "全部服务"
+                t!("all Services", "全部服务")
             },
         ),
-        ("d", "选择服务"),
-        ("c", "体检"),
-        ("s", "服务状态"),
-        ("l", "日志"),
-        ("?", "帮助"),
-        ("q", "退出"),
+        ("d", t!("pick Services", "选择服务")),
+        ("c", t!("preflight", "体检")),
+        ("s", t!("daemon status", "服务状态")),
+        ("l", t!("logs", "日志")),
+        ("?", t!("help", "帮助")),
+        ("q", t!("quit", "退出")),
     ];
     let spans: Vec<Span> = keys
         .iter()
@@ -849,34 +951,68 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
     let commands: [(&str, &str); 7] = [
         (
             "pawpulse discover",
-            "从集群里勾选要监控的 Service，生成 targets",
+            t!(
+                "pick Services to monitor, write targets",
+                "从集群里勾选要监控的 Service，生成 targets"
+            ),
         ),
-        ("pawpulse check", "体检：配置、心跳 URL、集群连通性"),
-        ("pawpulse service install", "安装为 systemd 守护进程并启动"),
-        ("pawpulse service status", "守护进程状态"),
-        ("pawpulse service logs", "跟随查看守护进程日志"),
-        ("pawpulse run", "前台运行 agent（守护进程执行的就是它）"),
-        ("pawpulse <命令> --help", "查看某个命令的全部参数"),
+        (
+            "pawpulse check",
+            t!(
+                "preflight: config, heartbeat URLs, cluster access",
+                "体检：配置、心跳 URL、集群连通性"
+            ),
+        ),
+        (
+            "pawpulse service install",
+            t!(
+                "install and start the systemd daemon",
+                "安装为 systemd 守护进程并启动"
+            ),
+        ),
+        (
+            "pawpulse service status",
+            t!("daemon status", "守护进程状态"),
+        ),
+        (
+            "pawpulse service logs",
+            t!("follow the daemon logs", "跟随查看守护进程日志"),
+        ),
+        (
+            "pawpulse run",
+            t!(
+                "run the agent in the foreground",
+                "前台运行 agent（守护进程执行的就是它）"
+            ),
+        ),
+        (
+            t!("pawpulse <command> --help", "pawpulse <命令> --help"),
+            t!("all options of a command", "查看某个命令的全部参数"),
+        ),
     ];
     let mut lines: Vec<Line> = commands
         .iter()
         .map(|(cmd, what)| {
             Line::from(vec![
-                Span::styled(pad(cmd, 26), theme.brand()),
+                Span::styled(pad(cmd, 27), theme.brand()),
                 Span::raw(*what),
             ])
         })
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        format!(
+        tf!(
+            "Config dir {}    targets from {}",
             "配置目录 {}    targets 来源 {}",
             host::CONFIG_DIR,
             app.settings.targets_source()
         ),
         theme.dim(),
     ));
-    lines.push(Line::styled("按任意键关闭", theme.dim()));
+    lines.push(Line::styled(
+        t!("Press any key to close", "按任意键关闭"),
+        theme.dim(),
+    ));
 
     let popup = area.centered(
         Constraint::Length(82.min(area.width)),
@@ -890,7 +1026,7 @@ fn render_help(frame: &mut Frame, app: &App, area: Rect) {
                 .border_type(BorderType::Rounded)
                 .border_style(theme.brand())
                 .title(Span::styled(
-                    " 命令 ",
+                    t!(" Commands ", " 命令 "),
                     theme.brand().add_modifier(Modifier::BOLD),
                 ))
                 .padding(Padding::new(2, 2, 1, 1)),
@@ -919,8 +1055,12 @@ fn loaded<T>(result: Result<T, ConfigError>, absent_ok: bool) -> Loaded<T> {
         Ok(v) => Loaded::Ready(v),
         Err(ConfigError::Io { source, .. }) => match source.kind() {
             std::io::ErrorKind::NotFound if absent_ok => Loaded::Absent,
-            std::io::ErrorKind::NotFound => Loaded::Failed("文件不存在".into()),
-            std::io::ErrorKind::PermissionDenied => Loaded::Failed("无权读取，需要 sudo".into()),
+            std::io::ErrorKind::NotFound => {
+                Loaded::Failed(t!("file not found", "文件不存在").into())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                Loaded::Failed(t!("permission denied, needs sudo", "无权读取，需要 sudo").into())
+            }
             _ => Loaded::Failed(source.to_string()),
         },
         Err(e) => Loaded::Failed(e.to_string()),
@@ -980,7 +1120,7 @@ async fn cluster_loop(settings: Settings, tx: mpsc::UnboundedSender<Msg>) {
     let client = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         Ok(Ok(client)) => client,
         Ok(Err(e)) => return fail(one_line(&e)),
-        Err(_) => return fail("连接超时".into()),
+        Err(_) => return fail(t!("connection timed out", "连接超时").into()),
     };
 
     if settings.targets_file.is_none() {
@@ -989,7 +1129,9 @@ async fn cluster_loop(settings: Settings, tx: mpsc::UnboundedSender<Msg>) {
         let targets = match tokio::time::timeout(CONNECT_TIMEOUT, load).await {
             Ok(Ok(t)) => Loaded::Ready(t),
             Ok(Err(e)) => Loaded::Failed(e),
-            Err(_) => Loaded::Failed("读取 ConfigMap 超时".into()),
+            Err(_) => {
+                Loaded::Failed(t!("timed out reading the ConfigMap", "读取 ConfigMap 超时").into())
+            }
         };
         let _ = tx.send(Msg::Targets(targets));
     }
@@ -1000,8 +1142,18 @@ async fn cluster_loop(settings: Settings, tx: mpsc::UnboundedSender<Msg>) {
     let synced = snapshot.wait_for(|s| s.is_some());
     match tokio::time::timeout(SYNC_TIMEOUT, synced).await {
         Ok(Ok(_)) => {}
-        Ok(Err(_)) => return fail("发现模块意外退出".into()),
-        Err(_) => return fail("首次同步超时（检查 apiserver 连通性和 list 权限）".into()),
+        Ok(Err(_)) => {
+            return fail(t!("discovery module exited unexpectedly", "发现模块意外退出").into());
+        }
+        Err(_) => {
+            return fail(
+                t!(
+                    "first sync timed out (check apiserver connectivity and list permissions)",
+                    "首次同步超时（检查 apiserver 连通性和 list 权限）"
+                )
+                .into(),
+            );
+        }
     }
     loop {
         let current = snapshot.borrow_and_update().clone();
