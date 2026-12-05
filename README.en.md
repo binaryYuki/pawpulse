@@ -41,6 +41,15 @@ The release page has binaries for Linux (amd64 / arm64, statically linked) and m
 curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh | sh
 ```
 
+The interface is in English by default. For Chinese, add `--lang cn` (`... | sh -s -- --lang cn`), or switch at any time:
+
+```sh
+sudo pawpulse set language cn    # switch to Chinese; en switches back
+pawpulse set language            # show the current language
+```
+
+The language applies to the command line, the home screen, the logs, and the web panel. With `sudo` the setting is machine-wide (`/etc/pawpulse/lang`) and the daemon and the panel read it too (running ones switch after a restart); without `sudo` it applies to your user only (`~/.config/pawpulse/lang`). The `PAWPULSE_LANG` environment variable takes precedence over both. The panel also has its own switch in the top bar, which affects only the current browser. Failure reasons sent to the monitoring platforms and metric names are always in English.
+
 Or build from source (Rust 1.94+): `cargo build --release`.
 
 ## Quick start
@@ -82,6 +91,7 @@ You build and push the image yourself; manifests are in `deploy/`. See the **[Da
 | `pawpulse target list` / `set` | Show or change the settings of a monitored Service, for example `pawpulse target set <ns/name> --scaled-to-zero down` |
 | `pawpulse service install` | Installs and starts the systemd service (safe to rerun, which is how you upgrade; existing config is kept) |
 | `pawpulse upgrade` | Upgrades to the latest release: downloads the package for this platform, verifies its SHA-256, replaces the binary, and restarts the daemon and the panel if they are running. `--check` only checks; `--version v0.3.1` installs a specific version (downgrades allowed); `--no-restart` skips the restart. The "升级版本" button on the panel's daemon page does the same thing |
+| `pawpulse set language <en\|cn>` | Switches the interface language (English by default). Without a value, prints the current one |
 | `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | Day-to-day management of the daemon |
 | `pawpulse run` | Runs the agent in the foreground; this is what the daemon and the DaemonSet execute |
 | `pawpulse tunnel` | Put the web panel on the internet through a Cloudflare Tunnel (wizard); manage it with `on` / `off` / `status` / `token` / `logs` |

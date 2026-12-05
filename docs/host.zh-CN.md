@@ -34,7 +34,7 @@
 
 ```sh
 curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh \
-  | sh -s -- --cluster my-cluster
+  | sh -s -- --cluster my-cluster --lang cn
 ```
 
 它做了这些事：
