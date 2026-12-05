@@ -49,19 +49,19 @@ pub struct TunnelArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum TunnelAction {
-    /// 重新打开已配置好的 tunnel 和面板，并给出新的登录链接
+    /// Turn the configured tunnel and panel back on and print a new login link
     On,
-    /// 关闭 tunnel 和面板（面板立即从公网消失；配置保留，可以再 on）
+    /// Turn the tunnel and panel off (the panel leaves the internet at once; config is kept, so `on` works again)
     Off {
-        /// 同时删除 tunnel 配置（含 Cloudflare token）和两个 systemd 单元
+        /// Also delete the tunnel config (including the Cloudflare token) and both systemd units
         #[arg(long)]
         purge: bool,
     },
-    /// 查看模式、公网地址和两个单元的状态
+    /// Show the mode, the public address and the state of both units
     Status,
-    /// 生成一个新的一次性登录链接（10 分钟内有效，只能用一次）
+    /// Create a new one-time login link (valid for 10 minutes, usable once)
     Token,
-    /// 查看 cloudflared 的日志
+    /// Show the cloudflared log
     Logs {
         #[arg(long, short = 'n', default_value_t = 100)]
         lines: u32,
@@ -73,22 +73,22 @@ pub enum TunnelAction {
 /// 不带子命令时进入配置向导；给了 `--quick` 或 `--token-file` 就不再提问。
 #[derive(Debug, Clone, Args)]
 pub struct SetupArgs {
-    /// 用临时地址（*.trycloudflare.com），不需要 Cloudflare 账号
+    /// Use a temporary address (*.trycloudflare.com); no Cloudflare account needed
     #[arg(long, conflicts_with_all = ["token_file", "hostname"])]
     pub quick: bool,
-    /// 从文件读取 Cloudflare tunnel token（配合 --hostname，用于脚本）
+    /// Read the Cloudflare tunnel token from a file (with --hostname, for scripts)
     #[arg(long, requires = "hostname")]
     pub token_file: Option<PathBuf>,
-    /// 在 Cloudflare 后台给这个 tunnel 配的公网域名，例如 pawpulse.example.com
+    /// Public hostname configured for this tunnel in the Cloudflare dashboard, for example pawpulse.example.com
     #[arg(long)]
     pub hostname: Option<String>,
-    /// 面板监听的本机地址
+    /// Local address the panel listens on
     #[arg(long, default_value = PANEL_LISTEN)]
     pub listen: SocketAddr,
-    /// cloudflared 的路径。缺省在常见位置和 PATH 里找，找不到就询问是否下载
+    /// Path to cloudflared. By default searches common locations and PATH, and offers to download it if missing
     #[arg(long)]
     pub cloudflared: Option<PathBuf>,
-    /// 需要下载 cloudflared 时不询问，直接下载
+    /// Download cloudflared without asking when it is needed
     #[arg(long, short = 'y')]
     pub yes: bool,
 }

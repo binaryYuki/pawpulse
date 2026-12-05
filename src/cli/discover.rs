@@ -20,37 +20,34 @@ use crate::model::{
 
 #[derive(Debug, Clone, Args)]
 pub struct DiscoverArgs {
-    /// 输出的 ConfigMap 清单文件
+    /// ConfigMap manifest file to write
     #[arg(long, short, default_value = "targets.yaml")]
     pub output: PathBuf,
-    /// 已有的 targets 文件（ConfigMap 清单或纯 targets.yaml）；其中的条目会被预选并原样保留。
-    /// 缺省时如果 --output 指向的文件已存在就用它。
+    /// Existing targets file (ConfigMap manifest or plain targets.yaml); its entries are preselected and kept as they are. Defaults to the --output file if that already exists.
     #[arg(long)]
     pub existing: Option<PathBuf>,
-    /// ConfigMap 所在 namespace
+    /// Namespace of the ConfigMap
     #[arg(long, default_value = "pawpulse")]
     pub namespace: String,
-    /// ConfigMap 名
+    /// Name of the ConfigMap
     #[arg(long, default_value = "pawpulse-targets")]
     pub name: String,
-    /// 只打印发现结果，不选择、不写文件
+    /// Only print what was discovered; no selection, no file written
     #[arg(long)]
     pub dry_run: bool,
-    /// 只检查不生成：已有 targets 文件里只要有后端没配 readinessProbe 的 Service 就以非零状态退出。
-    /// 适合放进 CI。
+    /// Check only, write nothing: exit non-zero if any Service in the existing targets file has backends without a readinessProbe. Meant for CI.
     #[arg(long, conflicts_with_all = ["dry_run", "select"])]
     pub check: bool,
-    /// 跳过交互，直接选中这些 Service（逗号分隔的 ns/name）
+    /// Skip the prompt and select these Services (comma-separated ns/name)
     #[arg(long, value_delimiter = ',')]
     pub select: Option<Vec<ServiceRef>>,
-    /// 新增条目默认使用的 sink
+    /// Sinks used by newly added entries
     #[arg(long, value_delimiter = ',', default_value = "betterstack", value_parser = parse_sink)]
     pub sinks: Vec<SinkKind>,
-    /// 访问集群用的 kubeconfig。缺省依次尝试 KUBECONFIG、守护进程的环境文件、~/.kube/config、
-    /// k3s / rke2 / kubeadm / microk8s 的管理员 kubeconfig
+    /// Kubeconfig for the cluster. By default tries KUBECONFIG, the daemon's environment file, ~/.kube/config, then the admin kubeconfig of k3s / rke2 / kubeadm / microk8s
     #[arg(long)]
     pub kubeconfig: Option<PathBuf>,
-    /// 等待集群首次同步的超时秒数
+    /// Seconds to wait for the first cluster sync
     #[arg(long, default_value_t = 30)]
     pub sync_timeout: u64,
 }

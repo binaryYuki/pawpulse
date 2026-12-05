@@ -30,16 +30,16 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Args)]
 pub struct UpgradeArgs {
-    /// 只检查有没有新版本，不安装
+    /// Only check whether a newer version exists; do not install
     #[arg(long)]
     pub check: bool,
-    /// 安装指定版本（如 v0.3.1），缺省为最新发布。可以用来降级
+    /// Install a specific version (such as v0.3.1) instead of the latest release. Can be used to downgrade
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
-    /// 版本相同也重新安装
+    /// Reinstall even when the version is the same
     #[arg(long)]
     pub force: bool,
-    /// 装完不重启守护进程和面板
+    /// Do not restart the daemon and the panel afterwards
     #[arg(long)]
     pub no_restart: bool,
 }

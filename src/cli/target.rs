@@ -23,17 +23,16 @@ pub struct TargetArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum TargetAction {
-    /// 列出已纳管的服务及其设置
+    /// List monitored Services and their settings
     List {
         #[command(flatten)]
         file: FileArgs,
     },
-    /// 修改一个已纳管服务的设置；守护进程 10 秒内自动生效
+    /// Change a setting of one monitored Service; the daemon picks it up within 10 seconds
     Set {
-        /// 要修改的服务（ns/name）
+        /// Service to change (ns/name)
         service: ServiceRef,
-        /// 服务被 KEDA 空闲缩到 0 时上报什么（不由 KEDA 伸缩的服务没有 Pod 一律报异常）：
-        /// up = 正常（默认），down = 异常
+        /// What to report when KEDA has scaled the idle Service to zero (Services not scaled by KEDA are always unhealthy without Pods): up = healthy (default), down = unhealthy
         #[arg(long, value_name = "up|down")]
         scaled_to_zero: ScaledToZero,
         #[command(flatten)]
@@ -43,7 +42,7 @@ pub enum TargetAction {
 
 #[derive(Debug, Clone, Args)]
 pub struct FileArgs {
-    /// targets 文件（纯 targets.yaml 或 ConfigMap 清单）。缺省用守护进程环境文件里的 TARGETS_FILE
+    /// Targets file (plain targets.yaml or a ConfigMap manifest). Defaults to TARGETS_FILE from the daemon's environment file
     #[arg(long, short)]
     pub file: Option<PathBuf>,
 }

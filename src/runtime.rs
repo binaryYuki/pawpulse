@@ -47,21 +47,21 @@ pub enum LogFormat {
 
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
-    /// 本节点名。集群内由 downward API（spec.nodeName）注入；宿主机上缺省取小写主机名
+    /// Name of this node. Injected by the downward API (spec.nodeName) in a cluster; defaults to the lowercased hostname on a host
     #[arg(long, env = "NODE_NAME")]
     pub node_name: Option<String>,
-    /// 本节点 IP（downward API status.hostIP）
+    /// IP of this node (downward API status.hostIP)
     #[arg(long, env = "NODE_IP")]
     pub node_ip: Option<IpAddr>,
-    /// agent 所在 namespace，用于查找 targets ConfigMap
+    /// Namespace the agent runs in, used to find the targets ConfigMap
     #[arg(long, env = "POD_NAMESPACE", default_value = "pawpulse")]
     pub namespace: String,
-    /// 集群名，进指标 tag
+    /// Cluster name, used as a metric tag
     #[arg(long, env = "CLUSTER")]
     pub cluster: String,
     #[arg(long, env = "TARGETS_CONFIGMAP", default_value = "pawpulse-targets")]
     pub targets_configmap: String,
-    /// 从本地文件读 targets 并热加载（宿主机模式）；不设则 watch 上面的 ConfigMap
+    /// Read targets from a local file and hot-reload it (host mode); when unset, watch the ConfigMap above
     #[arg(long, env = "TARGETS_FILE")]
     pub targets_file: Option<PathBuf>,
     #[arg(

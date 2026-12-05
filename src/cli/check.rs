@@ -23,18 +23,18 @@ const CLUSTER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Args)]
 pub struct CheckArgs {
-    /// 守护进程的环境文件；其中的 CLUSTER、KUBECONFIG、TARGETS_FILE 等会被采用
+    /// The daemon's environment file; CLUSTER, KUBECONFIG, TARGETS_FILE and the like are taken from it
     #[arg(long, default_value = host::ENV_FILE)]
     pub env_file: PathBuf,
-    /// targets 文件（缺省：环境文件里的 TARGETS_FILE，否则读集群里的 ConfigMap）
+    /// Targets file (default: TARGETS_FILE from the environment file, otherwise the ConfigMap in the cluster)
     #[arg(long)]
     pub targets_file: Option<PathBuf>,
-    /// 心跳文件（缺省：环境文件里的 HEARTBEATS_FILE）
+    /// Heartbeats file (default: HEARTBEATS_FILE from the environment file)
     #[arg(long)]
     pub heartbeats_file: Option<PathBuf>,
     #[arg(long)]
     pub kubeconfig: Option<PathBuf>,
-    /// 只校验本地文件，不连集群
+    /// Validate local files only; do not connect to the cluster
     #[arg(long)]
     pub offline: bool,
 }

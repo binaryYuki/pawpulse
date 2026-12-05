@@ -23,11 +23,11 @@ pub struct ServiceArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ServiceAction {
-    /// 安装（或升级）systemd 服务并启动；可重复执行，已有配置会保留
+    /// Install (or upgrade) the systemd service and start it; safe to rerun, existing config is kept
     Install(InstallArgs),
-    /// 停止并移除 systemd 服务
+    /// Stop and remove the systemd service
     Uninstall {
-        /// 同时删除 /etc/pawpulse（含心跳 URL）和 /usr/local/bin/pawpulse
+        /// Also delete /etc/pawpulse (including heartbeat URLs) and /usr/local/bin/pawpulse
         #[arg(long)]
         purge: bool,
     },
@@ -36,12 +36,12 @@ pub enum ServiceAction {
     Restart,
     /// systemctl status
     Status,
-    /// 跟随查看 journald 日志
+    /// Follow the journald log
     Logs {
-        /// 先显示最近多少行
+        /// How many recent lines to show first
         #[arg(long, short = 'n', default_value_t = 100)]
         lines: u32,
-        /// 打印后退出，不跟随
+        /// Print and exit instead of following
         #[arg(long)]
         no_follow: bool,
     },
@@ -49,16 +49,16 @@ pub enum ServiceAction {
 
 #[derive(Debug, Clone, Args)]
 pub struct InstallArgs {
-    /// 集群名，进指标 tag。首次安装必填，之后沿用环境文件里的值
+    /// Cluster name, used as a metric tag. Required on first install; later runs reuse the value in the environment file
     #[arg(long)]
     pub cluster: Option<String>,
-    /// 节点名，必须与 `kubectl get nodes` 一致。缺省由守护进程取小写主机名
+    /// Node name; must match `kubectl get nodes`. Defaults to the lowercased hostname
     #[arg(long)]
     pub node_name: Option<String>,
-    /// 访问集群用的 kubeconfig。缺省自动查找 k3s / rke2 / kubeadm / microk8s 的管理员 kubeconfig
+    /// Kubeconfig for the cluster. By default looks for the admin kubeconfig of k3s / rke2 / kubeadm / microk8s
     #[arg(long)]
     pub kubeconfig: Option<PathBuf>,
-    /// 只安装和 enable，不启动
+    /// Install and enable only; do not start
     #[arg(long)]
     pub no_start: bool,
 }

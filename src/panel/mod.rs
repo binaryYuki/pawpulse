@@ -33,13 +33,13 @@ const CONNECT_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Args)]
 pub struct PanelArgs {
-    /// 监听地址，必须是回环地址
+    /// Listen address; must be a loopback address
     #[arg(long, env = "PAWPULSE_PANEL_LISTEN", default_value = host::PANEL_LISTEN)]
     pub listen: SocketAddr,
-    /// 待使用的登录 token 记录文件
+    /// File holding the pending login token
     #[arg(long, default_value = host::LOGIN_TOKEN_FILE, hide = true)]
     pub login_file: PathBuf,
-    /// 守护进程的环境文件
+    /// The daemon's environment file
     #[arg(long, default_value = host::ENV_FILE, hide = true)]
     pub env_file: PathBuf,
 }
