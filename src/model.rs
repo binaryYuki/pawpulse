@@ -7,6 +7,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::tf;
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -40,9 +41,20 @@ impl fmt::Display for ServiceRef {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("service 必须是 `namespace/name` 形式，得到 `{0}`")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceRefParseError(pub String);
+
+impl fmt::Display for ServiceRefParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&tf!(
+            "service must be in `namespace/name` form, got `{}`",
+            "service 必须是 `namespace/name` 形式，得到 `{}`",
+            self.0
+        ))
+    }
+}
+
+impl std::error::Error for ServiceRefParseError {}
 
 impl FromStr for ServiceRef {
     type Err = ServiceRefParseError;
@@ -155,7 +167,10 @@ impl FromStr for ScaledToZero {
         match s {
             "up" => Ok(Self::Up),
             "down" => Ok(Self::Down),
-            other => Err(format!("未知取值 `{other}`，可选 up（正常）、down（异常）")),
+            other => Err(tf!(
+                "unknown value `{other}`, expected up or down",
+                "未知取值 `{other}`，可选 up（正常）、down（异常）"
+            )),
         }
     }
 }
@@ -475,18 +490,36 @@ impl Heartbeats {
 
 // ---------- 错误 ----------
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ConfigError {
-    #[error("YAML 解析失败: {0}")]
     Parse(String),
-    #[error("{0}")]
     Invalid(String),
-    #[error("读取 {path} 失败: {source}")]
     Io {
         path: String,
-        #[source]
         source: std::io::Error,
     },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(m) => f.write_str(&tf!("failed to parse YAML: {m}", "YAML 解析失败: {m}")),
+            Self::Invalid(m) => f.write_str(m),
+            Self::Io { path, source } => f.write_str(&tf!(
+                "failed to read {path}: {source}",
+                "读取 {path} 失败: {source}"
+            )),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
 }
 
 /// sink 错误。`message` 不得包含 URL 或 token。

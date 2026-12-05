@@ -14,6 +14,7 @@ use crate::cli::{service, style};
 use crate::config::{TARGETS_KEY, extract_targets_yaml, parse_targets};
 use crate::host::{self, HostEnv, Settings};
 use crate::model::{ScaledToZero, ServiceRef, Target};
+use crate::{t, tf};
 
 #[derive(Debug, Clone, Args)]
 pub struct TargetArgs {
@@ -23,17 +24,16 @@ pub struct TargetArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum TargetAction {
-    /// 列出已纳管的服务及其设置
+    /// List monitored Services and their settings
     List {
         #[command(flatten)]
         file: FileArgs,
     },
-    /// 修改一个已纳管服务的设置；守护进程 10 秒内自动生效
+    /// Change a setting of one monitored Service; the daemon picks it up within 10 seconds
     Set {
-        /// 要修改的服务（ns/name）
+        /// Service to change (ns/name)
         service: ServiceRef,
-        /// 服务被 KEDA 空闲缩到 0 时上报什么（不由 KEDA 伸缩的服务没有 Pod 一律报异常）：
-        /// up = 正常（默认），down = 异常
+        /// What to report when KEDA has scaled the idle Service to zero (Services not scaled by KEDA are always unhealthy without Pods): up = healthy (default), down = unhealthy
         #[arg(long, value_name = "up|down")]
         scaled_to_zero: ScaledToZero,
         #[command(flatten)]
@@ -43,7 +43,7 @@ pub enum TargetAction {
 
 #[derive(Debug, Clone, Args)]
 pub struct FileArgs {
-    /// targets 文件（纯 targets.yaml 或 ConfigMap 清单）。缺省用守护进程环境文件里的 TARGETS_FILE
+    /// Targets file (plain targets.yaml or a ConfigMap manifest). Defaults to TARGETS_FILE from the daemon's environment file
     #[arg(long, short)]
     pub file: Option<PathBuf>,
 }
@@ -55,10 +55,12 @@ impl FileArgs {
         }
         Settings::resolve(HostEnv::load(Path::new(host::ENV_FILE)))
             .targets_file
-            .context(
+            .context(t!(
+                "The daemon's targets come from a ConfigMap, so there is no local file to change.\n\
+                 Pass -f with the ConfigMap manifest file, then kubectl apply it yourself.",
                 "守护进程的 targets 来自 ConfigMap，这里没有本地文件可改。\n\
-                 请用 -f 指定 ConfigMap 清单文件，改完后自行 kubectl apply。",
-            )
+                 请用 -f 指定 ConfigMap 清单文件，改完后自行 kubectl apply。"
+            ))
     }
 }
 
@@ -104,7 +106,12 @@ pub fn plan_scaled_to_zero(
     let target = targets
         .iter_mut()
         .find(|t| &t.service == service)
-        .ok_or_else(|| format!("`{service}` 不在已纳管的服务里，请先纳管它"))?;
+        .ok_or_else(|| {
+            tf!(
+                "`{service}` is not a monitored Service, monitor it first",
+                "`{service}` 不在已纳管的服务里，请先纳管它"
+            )
+        })?;
     if target.scaled_to_zero == policy {
         return Ok(None);
     }
@@ -114,34 +121,56 @@ pub fn plan_scaled_to_zero(
     // 写文件前回读自检：生成的内容必须能被 run 侧的解析器接受，且语义不变。
     let reparsed = extract_targets_yaml(&out)
         .and_then(|inner| parse_targets(&inner).map_err(|e| e.to_string()))
-        .map_err(|e| format!("自检失败：{e}"))?;
+        .map_err(|e| tf!("self-check failed: {e}", "自检失败：{e}"))?;
     if reparsed != targets {
-        return Err("自检失败：生成的 targets 回读后与预期不一致".into());
+        return Err(t!(
+            "self-check failed: the generated targets do not match what was expected when read back",
+            "自检失败：生成的 targets 回读后与预期不一致"
+        )
+        .into());
     }
     Ok(Some(out))
 }
 
 fn read(path: &Path) -> anyhow::Result<String> {
-    std::fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))
+    std::fs::read_to_string(path)
+        .with_context(|| tf!("failed to read {}", "读取 {} 失败", path.display()))
 }
 
 fn list(path: &Path) -> anyhow::Result<()> {
     let text = read(path)?;
     let inner = extract_targets_yaml(&text).map_err(|e| anyhow::anyhow!(e))?;
-    let targets =
-        parse_targets(&inner).with_context(|| format!("{} 里的 targets 无效", path.display()))?;
+    let targets = parse_targets(&inner).with_context(|| {
+        tf!(
+            "invalid targets in {}",
+            "{} 里的 targets 无效",
+            path.display()
+        )
+    })?;
     if targets.is_empty() {
-        eprintln!("{} 里还没有纳管任何服务。", path.display());
+        eprintln!(
+            "{}",
+            tf!(
+                "No Services are monitored in {} yet.",
+                "{} 里还没有纳管任何服务。",
+                path.display()
+            )
+        );
         return Ok(());
     }
+    // 英文说法更长，列宽跟着语言走。
+    let zero_width = t!(16, 12);
     println!(
-        "{:<44} {:<28} {:<10} {:<12} SINKS",
-        "SERVICE", "PROBE", "DOWN_AFTER", "缩到 0 时"
+        "{:<44} {:<28} {:<10} {:<zero_width$} SINKS",
+        "SERVICE",
+        "PROBE",
+        "DOWN_AFTER",
+        t!("SCALED_TO_0", "缩到 0 时")
     );
     for t in &targets {
         let sinks: Vec<&str> = t.sinks.iter().map(|s| s.as_str()).collect();
         println!(
-            "{:<44} {:<28} {:<10} {:<12} {}",
+            "{:<44} {:<28} {:<10} {:<zero_width$} {}",
             t.service.to_string(),
             probe_text(t),
             humantime::format_duration(t.down_after).to_string(),
@@ -156,17 +185,27 @@ fn set(path: &Path, service: &ServiceRef, policy: ScaledToZero) -> anyhow::Resul
     let text = read(path)?;
     let label = scaled_to_zero_text(policy);
     match plan_scaled_to_zero(&text, service, policy).map_err(|e| anyhow::anyhow!(e))? {
-        None => style::ok(&format!("{service} 缩到 0 时本来就是{label}，没有改动")),
+        None => style::ok(&tf!(
+            "{service} already {label} when scaled to zero, nothing changed",
+            "{service} 缩到 0 时本来就是{label}，没有改动"
+        )),
         Some(new) => {
             if new.trim().is_empty() {
-                bail!("生成的内容为空，已中止");
+                bail!(t!(
+                    "the generated content is empty, aborting",
+                    "生成的内容为空，已中止"
+                ));
             }
             service::write_file(path, &new, 0o644)?;
-            style::ok(&format!(
+            style::ok(&tf!(
+                "{service} now {label} when scaled to zero (written to {})",
                 "{service} 缩到 0 时{label}（已写入 {}）",
                 path.display()
             ));
-            style::hint("守护进程 10 秒内自动生效；ConfigMap 清单需要自行 kubectl apply。");
+            style::hint(t!(
+                "The daemon picks it up within 10 seconds; for a ConfigMap manifest, kubectl apply it yourself.",
+                "守护进程 10 秒内自动生效；ConfigMap 清单需要自行 kubectl apply。"
+            ));
         }
     }
     Ok(())

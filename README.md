@@ -41,8 +41,17 @@ pawpulse discover                      pawpulse run（每个节点一个）
 发布页提供 Linux（amd64 / arm64，静态链接）和 macOS（Apple Silicon）的二进制。安装脚本会下载对应平台的包、校验 SHA-256，装到 `/usr/local/bin`：
 
 ```sh
-curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh | sh -s -- --lang cn
 ```
+
+界面默认是英文，`--lang cn` 装成中文。装好以后随时可以切换：
+
+```sh
+sudo pawpulse set language cn    # 切到中文；en 切回英文
+pawpulse set language            # 查看当前语言
+```
+
+语言作用于命令行、首页、日志和 Web 面板。`sudo` 运行时写的是全机设置 `/etc/pawpulse/lang`，守护进程和面板也读它（在运行的要重启后才换）；不带 `sudo` 时只对当前用户生效（`~/.config/pawpulse/lang`）。环境变量 `PAWPULSE_LANG` 的优先级最高。面板右上角另有一个只影响当前浏览器的语言切换。上报给监控平台的失败原因、指标名始终是英文。
 
 也可以从源码构建（需要 Rust 1.94+）：`cargo build --release`。
 
@@ -55,7 +64,7 @@ curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/insta
 ```sh
 # 下载二进制，并安装、启动 systemd 服务
 curl -fsSL https://github.com/binaryYuki/pawpulse/releases/latest/download/install.sh \
-  | sh -s -- --cluster my-cluster
+  | sh -s -- --cluster my-cluster --lang cn
 
 # 勾选要监控的服务，写进守护进程读的那份文件（10 秒内自动生效）
 sudo pawpulse discover -o /etc/pawpulse/targets.yaml
@@ -85,6 +94,7 @@ sudo pawpulse check
 | `pawpulse target list` / `set` | 查看、调整已纳管服务的设置，例如 `pawpulse target set <ns/name> --scaled-to-zero down` |
 | `pawpulse service install` | 安装为 systemd 服务并启动（可重复执行，用于升级；已有配置保留） |
 | `pawpulse upgrade` | 升级到最新发布的版本：下载当前平台的包、校验 SHA-256、替换二进制，并重启在跑的守护进程和面板。`--check` 只检查；`--version v0.3.1` 装指定版本（可降级）；`--no-restart` 不重启。面板「守护进程」页的「升级版本」按钮做的是同一件事 |
+| `pawpulse set language <en\|cn>` | 切换界面语言（默认英文）。不带值时显示当前语言 |
 | `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | 守护进程的日常管理 |
 | `pawpulse run` | 前台运行 agent，守护进程和 DaemonSet 执行的就是它 |
 | `pawpulse tunnel` | 用 Cloudflare Tunnel 把 Web 管理面板放到公网（向导）；`on` / `off` / `status` / `token` / `logs` 管理它 |

@@ -13,16 +13,29 @@ set -eu
 # 输出通常被重定向到文件，里面有 token：让这个文件一创建就只有自己能读。
 umask 077
 
+# msg <英文> <中文>：提示语言跟随 PAWPULSE_LANG（缺省英文）。
+msg() {
+    case "${PAWPULSE_LANG:-}" in
+        cn | zh*) printf '%s\n' "$2" ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 NAMESPACE="pawpulse"
 SECRET="pawpulse-host-token"
 
 server="${1:-$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')}"
-[ -n "$server" ] || { echo "无法确定 apiserver 地址，请作为第一个参数传入" >&2; exit 1; }
+[ -n "$server" ] || {
+    msg "cannot determine the apiserver address; pass it as the first argument" \
+        "无法确定 apiserver 地址，请作为第一个参数传入" >&2
+    exit 1
+}
 
 ca=$(kubectl -n "$NAMESPACE" get secret "$SECRET" -o jsonpath='{.data.ca\.crt}')
 token=$(kubectl -n "$NAMESPACE" get secret "$SECRET" -o jsonpath='{.data.token}' | base64 -d)
 if [ -z "$ca" ] || [ -z "$token" ]; then
-    echo "Secret $NAMESPACE/$SECRET 里还没有 token，先执行 kubectl apply -f deploy/host/rbac.yaml" >&2
+    msg "Secret $NAMESPACE/$SECRET has no token yet; run kubectl apply -f deploy/host/rbac.yaml first" \
+        "Secret $NAMESPACE/$SECRET 里还没有 token，先执行 kubectl apply -f deploy/host/rbac.yaml" >&2
     exit 1
 fi
 

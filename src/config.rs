@@ -18,6 +18,7 @@ use crate::model::{
     MetricsEndpoint, ProbeKind, ProbeMode, ProbeSpec, ScaledToZero, Scheme, SecretString,
     ServiceRef, SinkKind, Target,
 };
+use crate::{t, tf};
 
 /// ConfigMap 里存放 targets 的 data key。
 pub const TARGETS_KEY: &str = "targets.yaml";
@@ -82,7 +83,10 @@ pub fn parse_targets(yaml: &str) -> Result<Vec<Target>, ConfigError> {
         let bad = |msg: String| ConfigError::Invalid(format!("targets[{i}] ({service}): {msg}"));
 
         if let Some(first) = seen.insert(service.clone(), i) {
-            return Err(bad(format!("service 重复，已在 targets[{first}] 出现")));
+            return Err(bad(tf!(
+                "duplicate service, already listed in targets[{first}]",
+                "service 重复，已在 targets[{first}] 出现"
+            )));
         }
         let mut target =
             build_target(service.clone(), t.probe, t.down_after, t.sinks).map_err(bad)?;
@@ -102,7 +106,7 @@ fn build_target(
     let probe = probe.map(build_probe).transpose()?;
 
     if sinks.is_empty() {
-        return Err("sinks 至少需要 1 个".to_owned());
+        return Err(t!("at least 1 sink is required", "sinks 至少需要 1 个").to_owned());
     }
     let mut seen = HashSet::new();
     let sinks: Vec<SinkKind> = sinks.into_iter().filter(|s| seen.insert(*s)).collect();
@@ -120,13 +124,22 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
     let port = u16::try_from(p.port)
         .ok()
         .filter(|p| *p != 0)
-        .ok_or_else(|| format!("probe.port {} 必须在 1–65535 之间", p.port))?;
+        .ok_or_else(|| {
+            tf!(
+                "probe.port {} must be between 1 and 65535",
+                "probe.port {} 必须在 1–65535 之间",
+                p.port
+            )
+        })?;
 
     let kind = match p.kind {
         RawProbeType::Http => {
             let path = p.path.unwrap_or_else(|| "/".to_owned());
             if !path.starts_with('/') {
-                return Err(format!("probe.path `{path}` 必须以 `/` 开头"));
+                return Err(tf!(
+                    "probe.path `{path}` must start with `/`",
+                    "probe.path `{path}` 必须以 `/` 开头"
+                ));
             }
             ProbeKind::Http {
                 port,
@@ -136,10 +149,18 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
         }
         RawProbeType::Tcp => {
             if p.path.is_some() {
-                return Err("tcp 探测不支持 probe.path".to_owned());
+                return Err(t!(
+                    "probe.path is not supported for tcp probes",
+                    "tcp 探测不支持 probe.path"
+                )
+                .to_owned());
             }
             if p.scheme.is_some() {
-                return Err("tcp 探测不支持 probe.scheme".to_owned());
+                return Err(t!(
+                    "probe.scheme is not supported for tcp probes",
+                    "tcp 探测不支持 probe.scheme"
+                )
+                .to_owned());
             }
             ProbeKind::Tcp { port }
         }
@@ -147,7 +168,8 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
 
     let interval = p.interval.unwrap_or(DEFAULT_INTERVAL);
     if interval < MIN_INTERVAL {
-        return Err(format!(
+        return Err(tf!(
+            "interval {} must not be less than {}",
             "interval {} 不得小于 {}",
             humantime::format_duration(interval),
             humantime::format_duration(MIN_INTERVAL)
@@ -155,10 +177,11 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
     }
     let timeout = p.timeout.unwrap_or(DEFAULT_TIMEOUT);
     if timeout.is_zero() {
-        return Err("timeout 必须大于 0".to_owned());
+        return Err(t!("timeout must be greater than 0", "timeout 必须大于 0").to_owned());
     }
     if timeout >= interval {
-        return Err(format!(
+        return Err(tf!(
+            "timeout {} must be less than interval {}",
             "timeout {} 必须小于 interval {}",
             humantime::format_duration(timeout),
             humantime::format_duration(interval)
@@ -175,13 +198,15 @@ fn build_probe(p: RawProbe) -> Result<ProbeSpec, String> {
 
 /// 从文件内容里取出 targets 正文：既接受 ConfigMap 清单，也接受纯 targets.yaml。
 pub fn extract_targets_yaml(text: &str) -> Result<String, String> {
-    let value: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(text).map_err(|e| format!("不是合法的 YAML: {e}"))?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|e| tf!("not valid YAML: {e}", "不是合法的 YAML: {e}"))?;
     match value.get("data").and_then(|d| d.get(TARGETS_KEY)) {
-        Some(inner) => inner
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("data.\"{TARGETS_KEY}\" 不是字符串")),
+        Some(inner) => inner.as_str().map(str::to_owned).ok_or_else(|| {
+            tf!(
+                "data.\"{TARGETS_KEY}\" is not a string",
+                "data.\"{TARGETS_KEY}\" 不是字符串"
+            )
+        }),
         None => Ok(text.to_owned()),
     }
 }
@@ -236,9 +261,19 @@ pub fn parse_heartbeats(yaml: &str) -> Result<Heartbeats, ConfigError> {
         // 不使用 e 的文本：可能回显密钥原文，只保留位置。
         let loc = e
             .location()
-            .map(|l| format!("（第 {} 行，第 {} 列）", l.line(), l.column()))
+            .map(|l| {
+                tf!(
+                    " (line {}, column {})",
+                    "（第 {} 行，第 {} 列）",
+                    l.line(),
+                    l.column()
+                )
+            })
             .unwrap_or_default();
-        ConfigError::Parse(format!("心跳文件格式错误{loc}；出于安全不回显内容"))
+        ConfigError::Parse(tf!(
+            "invalid heartbeats file{loc}; content is not shown for security",
+            "心跳文件格式错误{loc}；出于安全不回显内容"
+        ))
     })?;
 
     let mut urls: HashMap<ServiceRef, HashMap<SinkKind, SecretString>> = HashMap::new();
@@ -249,7 +284,8 @@ pub fn parse_heartbeats(yaml: &str) -> Result<Heartbeats, ConfigError> {
         let mut m = HashMap::new();
         for (sink, url) in sinks {
             if url.trim().is_empty() {
-                return Err(ConfigError::Invalid(format!(
+                return Err(ConfigError::Invalid(tf!(
+                    "heartbeats[{service}].{}: URL must not be empty",
                     "heartbeats[{service}].{}: URL 不能为空",
                     sink.as_str()
                 )));
@@ -263,7 +299,11 @@ pub fn parse_heartbeats(yaml: &str) -> Result<Heartbeats, ConfigError> {
         Some(m) => {
             if m.host.trim().is_empty() || m.token.trim().is_empty() {
                 return Err(ConfigError::Invalid(
-                    "metrics.betterstack: host 和 token 不能为空".to_owned(),
+                    t!(
+                        "metrics.betterstack: host and token must not be empty",
+                        "metrics.betterstack: host 和 token 不能为空"
+                    )
+                    .to_owned(),
                 ));
             }
             Some(MetricsEndpoint {
@@ -321,7 +361,13 @@ pub fn render_heartbeats(hb: &Heartbeats) -> String {
         }),
     };
     let body = serde_yaml_ng::to_string(&file).unwrap_or_else(|_| "heartbeats: {}\n".to_owned());
-    format!("# 每个 target 的心跳 URL。键是 命名空间/服务名，必须与 targets 一致。\n{body}")
+    format!(
+        "{}\n{body}",
+        t!(
+            "# Heartbeat URL for each target. Keys are namespace/service and must match targets.",
+            "# 每个 target 的心跳 URL。键是 命名空间/服务名，必须与 targets 一致。"
+        )
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -358,14 +404,25 @@ pub fn apply_targets_yaml(
     let decision = decide_reload(&tx.borrow(), yaml);
     match decision {
         ReloadDecision::Update(new) => {
-            tracing::info!(count = new.len(), "targets 配置已更新");
+            tracing::info!(
+                count = new.len(),
+                "{}",
+                t!("targets updated", "targets 配置已更新")
+            );
             // send_replace：没有接收者时也要保存新值。
             tx.send_replace(Arc::new(new));
             Ok(true)
         }
         ReloadDecision::Unchanged => Ok(false),
         ReloadDecision::Reject(e) => {
-            tracing::error!(error = %e, "targets 配置校验失败，保留上一份有效配置");
+            tracing::error!(
+                error = %e,
+                "{}",
+                t!(
+                    "targets failed validation, keeping the last valid config",
+                    "targets 配置校验失败，保留上一份有效配置"
+                )
+            );
             Err(e)
         }
     }
@@ -381,7 +438,11 @@ fn apply_config_map(tx: &watch::Sender<Arc<Vec<Target>>>, cm: &ConfigMap) {
         None => {
             tracing::error!(
                 key = TARGETS_KEY,
-                "ConfigMap 缺少 targets 键，保留上一份有效配置"
+                "{}",
+                t!(
+                    "ConfigMap has no targets key, keeping the last valid config",
+                    "ConfigMap 缺少 targets 键，保留上一份有效配置"
+                )
             );
         }
     }
@@ -404,11 +465,26 @@ pub fn spawn_config_watch(
             match ev {
                 Ok(Event::Apply(cm)) | Ok(Event::InitApply(cm)) => apply_config_map(&tx, &cm),
                 Ok(Event::Delete(_)) => {
-                    tracing::warn!(configmap = %name, "ConfigMap 已被删除，保留上一份有效配置");
+                    tracing::warn!(
+                        configmap = %name,
+                        "{}",
+                        t!(
+                            "ConfigMap was deleted, keeping the last valid config",
+                            "ConfigMap 已被删除，保留上一份有效配置"
+                        )
+                    );
                 }
                 Ok(Event::Init) | Ok(Event::InitDone) => {}
                 Err(e) => {
-                    tracing::warn!(configmap = %name, error = %e, "ConfigMap watch 出错，退避重试");
+                    tracing::warn!(
+                        configmap = %name,
+                        error = %e,
+                        "{}",
+                        t!(
+                            "ConfigMap watch failed, backing off",
+                            "ConfigMap watch 出错，退避重试"
+                        )
+                    );
                 }
             }
             if tx.is_closed() {
@@ -460,14 +536,30 @@ fn apply_targets_file(tx: &watch::Sender<Arc<Vec<Target>>>, path: &Path) -> bool
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
-            tracing::error!(path = %path.display(), error = %e, "读取 targets 文件失败，保留上一份有效配置");
+            tracing::error!(
+                path = %path.display(),
+                error = %e,
+                "{}",
+                t!(
+                    "cannot read targets file, keeping the last valid config",
+                    "读取 targets 文件失败，保留上一份有效配置"
+                )
+            );
             return false;
         }
     };
     match extract_targets_yaml(&text) {
         Ok(inner) => apply_targets_yaml(tx, &inner).is_ok(),
         Err(e) => {
-            tracing::error!(path = %path.display(), error = %e, "targets 文件格式错误，保留上一份有效配置");
+            tracing::error!(
+                path = %path.display(),
+                error = %e,
+                "{}",
+                t!(
+                    "invalid targets file, keeping the last valid config",
+                    "targets 文件格式错误，保留上一份有效配置"
+                )
+            );
             false
         }
     }

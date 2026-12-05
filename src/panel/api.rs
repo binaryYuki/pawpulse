@@ -1,5 +1,6 @@
 //! 面板的 JSON 接口。字段含义以 `web/src/api/types.ts` 为准，两边要一起改。
 
+use crate::{t, tf};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
@@ -76,9 +77,9 @@ type ApiResult<T> = Result<T, ApiError>;
 
 /// 在阻塞线程池里执行（systemctl、journalctl 这类）。
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|_| ApiError::internal("后台任务异常结束"))
+    tokio::task::spawn_blocking(f).await.map_err(|_| {
+        ApiError::internal(t!("background task ended unexpectedly", "后台任务异常结束"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +107,11 @@ fn via_https(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
+/// 当前界面语言。登录页在有会话之前就要用它，所以放行（见 `guard`）；只暴露 `en` 或 `cn`。
+pub async fn lang() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "lang": crate::i18n::lang().as_str() }))
+}
+
 pub async fn login(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -115,7 +121,10 @@ pub async fn login(
     if !state.throttle.allowed(now) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
-            "尝试次数过多，请一分钟后再试",
+            t!(
+                "too many attempts, try again in a minute",
+                "尝试次数过多，请一分钟后再试"
+            ),
         ));
     }
     let token = body.token.trim().to_owned();
@@ -123,17 +132,32 @@ pub async fn login(
     let ok = blocking(move || auth::consume_login_token(&path, &token, auth::unix_now())).await?;
     if !ok {
         state.throttle.record_failure(now);
-        tracing::warn!("面板登录失败：token 无效、已用过或已过期");
+        tracing::warn!(
+            "{}",
+            t!(
+                "panel login failed: token is invalid, already used, or expired",
+                "面板登录失败：token 无效、已用过或已过期"
+            )
+        );
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "登录链接无效、已经用过或已过期。请在服务器上运行 sudo pawpulse tunnel token 重新生成",
+            t!(
+                "the login link is invalid, already used, or expired. Run sudo pawpulse tunnel token on the server to generate a new one",
+                "登录链接无效、已经用过或已过期。请在服务器上运行 sudo pawpulse tunnel token 重新生成"
+            ),
         ));
     }
     let session = state
         .sessions
         .create(now)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    tracing::info!("面板登录成功，已建立新会话");
+    tracing::info!(
+        "{}",
+        t!(
+            "panel login succeeded, new session created",
+            "面板登录成功，已建立新会话"
+        )
+    );
     let cookie = cookie(&session, auth::SESSION_TTL.as_secs(), via_https(&headers));
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
@@ -210,12 +234,17 @@ fn full_snapshot(cluster: &Cluster) -> Option<Snapshot> {
     }
 }
 
-const CONFIGMAP_MODE: &str = "守护进程的 targets 来自 ConfigMap，面板只能管理本地的 targets 文件";
+fn configmap_mode() -> &'static str {
+    t!(
+        "the daemon takes its targets from a ConfigMap; the panel can only manage a local targets file",
+        "守护进程的 targets 来自 ConfigMap，面板只能管理本地的 targets 文件"
+    )
+}
 
 fn load_targets(settings: &Settings) -> Result<Vec<Target>, String> {
     match &settings.targets_file {
         Some(path) => load_targets_file(path).map_err(|e| e.to_string()),
-        None => Err(CONFIGMAP_MODE.into()),
+        None => Err(configmap_mode().into()),
     }
 }
 
@@ -428,7 +457,11 @@ pub fn plan_targets(
     existing: &[Target],
 ) -> Result<(String, usize), String> {
     if sinks.is_empty() {
-        return Err("至少选择一个上报目标（betterstack / pulsetic）".into());
+        return Err(t!(
+            "select at least one sink (betterstack / pulsetic)",
+            "至少选择一个上报目标（betterstack / pulsetic）"
+        )
+        .into());
     }
     let selected = services
         .iter()
@@ -438,9 +471,9 @@ pub fn plan_targets(
     let text = render_targets(&targets);
     let reparsed = extract_targets_yaml(&text)
         .and_then(|inner| parse_targets(&inner).map_err(|e| e.to_string()))
-        .map_err(|e| format!("自检失败：{e}"))?;
+        .map_err(|e| tf!("self-check failed: {e}", "自检失败：{e}"))?;
     if reparsed != targets {
-        return Err("自检失败：生成的 targets 回读后与预期不一致".into());
+        return Err(t!("self-check failed: the generated targets do not match what was intended after re-reading", "自检失败：生成的 targets 回读后与预期不一致").into());
     }
     Ok((text, targets.len()))
 }
@@ -451,17 +484,21 @@ pub async fn put_targets(
 ) -> ApiResult<Json<serde_json::Value>> {
     let settings = state.settings();
     let Some(path) = settings.targets_file.clone() else {
-        return Err(ApiError::bad_request(CONFIGMAP_MODE));
+        return Err(ApiError::bad_request(configmap_mode()));
     };
     let Some(snapshot) = full_snapshot(&state.cluster()) else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "集群还没有同步完成，稍后再保存",
+            t!(
+                "the cluster has not finished syncing, save again in a moment",
+                "集群还没有同步完成，稍后再保存"
+            ),
         ));
     };
     // 现有文件坏了就不覆盖：里面可能有手写的探测配置，交给人在服务器上处理。
     let existing = absent_as_default(load_targets_file(&path)).map_err(|e| {
-        ApiError::bad_request(format!(
+        ApiError::bad_request(tf!(
+            "the existing {} is invalid, fix it on the server first: {e}",
             "现有的 {} 无效，请先在服务器上修复：{e}",
             path.display()
         ))
@@ -471,7 +508,11 @@ pub async fn put_targets(
     blocking(move || service::write_file(&path, &text, 0o644))
         .await?
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    tracing::info!(count, "面板更新了 targets");
+    tracing::info!(
+        count,
+        "{}",
+        t!("targets updated from the panel", "面板更新了 targets")
+    );
     Ok(Json(serde_json::json!({ "count": count })))
 }
 
@@ -487,7 +528,7 @@ pub async fn put_scaled_to_zero(
     Json(body): Json<ScaledToZeroBody>,
 ) -> ApiResult<StatusCode> {
     let Some(path) = state.settings().targets_file else {
-        return Err(ApiError::bad_request(CONFIGMAP_MODE));
+        return Err(ApiError::bad_request(configmap_mode()));
     };
     let service: ServiceRef = body
         .service
@@ -496,8 +537,13 @@ pub async fn put_scaled_to_zero(
     let policy = body.scaled_to_zero;
     let target = service.clone();
     let changed = blocking(move || -> Result<bool, ApiError> {
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| ApiError::bad_request(format!("读取 {} 失败：{e}", path.display())))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            ApiError::bad_request(tf!(
+                "failed to read {}: {e}",
+                "读取 {} 失败：{e}",
+                path.display()
+            ))
+        })?;
         match plan_scaled_to_zero(&text, &target, policy).map_err(ApiError::bad_request)? {
             None => Ok(false),
             Some(new) => service::write_file(&path, &new, 0o644)
@@ -507,7 +553,7 @@ pub async fn put_scaled_to_zero(
     })
     .await??;
     if changed {
-        tracing::info!(%service, scaled_to_zero = policy.as_str(), "面板修改了缩到 0 时的上报策略");
+        tracing::info!(%service, scaled_to_zero = policy.as_str(), "{}", t!("scaled-to-zero policy changed from the panel", "面板修改了缩到 0 时的上报策略"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -615,11 +661,16 @@ pub struct HeartbeatBody {
 pub fn validate_heartbeat_url(url: &str) -> Result<String, String> {
     let url = url.trim();
     if url.len() > MAX_URL_LEN {
-        return Err("URL 太长".into());
+        return Err(t!("URL is too long", "URL 太长").into());
     }
-    let parsed = reqwest::Url::parse(url).map_err(|_| "不是有效的 URL".to_owned())?;
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| t!("not a valid URL", "不是有效的 URL").to_owned())?;
     if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
-        return Err("心跳 URL 必须以 https:// 或 http:// 开头".into());
+        return Err(t!(
+            "the heartbeat URL must start with https:// or http://",
+            "心跳 URL 必须以 https:// 或 http:// 开头"
+        )
+        .into());
     }
     Ok(url.to_owned())
 }
@@ -652,7 +703,7 @@ pub fn plan_heartbeat(
     let text = render_heartbeats(&hb);
     match parse_heartbeats(&text) {
         Ok(reparsed) if reparsed == hb => Ok(text),
-        _ => Err("自检失败：生成的心跳文件回读后与预期不一致".into()),
+        _ => Err(t!("self-check failed: the generated heartbeats file does not match what was intended after re-reading", "自检失败：生成的心跳文件回读后与预期不一致").into()),
     }
 }
 
@@ -663,7 +714,8 @@ pub async fn put_heartbeat(
     let path = state.settings().heartbeats_file;
     // 现有文件解析不了就不动它，否则会把别的条目一起冲掉。
     let current = absent_as_default(load_heartbeats(&path)).map_err(|e| {
-        ApiError::bad_request(format!(
+        ApiError::bad_request(tf!(
+            "the existing {} is invalid, fix it on the server first: {e}",
             "现有的 {} 无效，请先在服务器上修复：{e}",
             path.display()
         ))
@@ -671,14 +723,22 @@ pub async fn put_heartbeat(
     let text = plan_heartbeat(current, &body.service, body.sink, body.url.as_deref())
         .map_err(ApiError::bad_request)?;
     let action = if body.url.is_some() {
-        "设置"
+        t!("set", "设置")
     } else {
-        "清除"
+        t!("cleared", "清除")
     };
     blocking(move || service::write_file(&path, &text, 0o600))
         .await?
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    tracing::info!(service = %body.service, sink = body.sink.as_str(), "面板{action}了心跳 URL");
+    tracing::info!(
+        service = %body.service,
+        sink = body.sink.as_str(),
+        "{}",
+        tf!(
+            "heartbeat URL {action} from the panel",
+            "面板{action}了心跳 URL"
+        )
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -757,12 +817,21 @@ pub async fn daemon_action(UrlPath(action): UrlPath<String>) -> ApiResult<Status
         "start" => "start",
         "stop" => "stop",
         "restart" => "restart",
-        _ => return Err(ApiError::new(StatusCode::NOT_FOUND, "没有这个操作")),
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                t!("no such action", "没有这个操作"),
+            ));
+        }
     };
     blocking(move || service::systemctl_captured(&[verb, UNIT_NAME]))
         .await?
         .map_err(ApiError::internal)?;
-    tracing::info!(action = verb, "面板操作了守护进程");
+    tracing::info!(
+        action = verb,
+        "{}",
+        t!("daemon controlled from the panel", "面板操作了守护进程")
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -806,9 +875,10 @@ pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
         "panel" => PANEL_UNIT,
         "upgrade" => upgrade::UPGRADE_UNIT,
         _ => {
-            return Err(ApiError::bad_request(
-                "unit 只能是 daemon、tunnel、panel 或 upgrade",
-            ));
+            return Err(ApiError::bad_request(t!(
+                "unit must be daemon, tunnel, panel or upgrade",
+                "unit 只能是 daemon、tunnel、panel 或 upgrade"
+            )));
         }
     };
     let after = query.after.filter(|c| !c.is_empty());
@@ -816,7 +886,7 @@ pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
         .as_ref()
         .is_some_and(|c| c.len() > 512 || c.starts_with('-'))
     {
-        return Err(ApiError::bad_request("游标无效"));
+        return Err(ApiError::bad_request(t!("invalid cursor", "游标无效")));
     }
     let mut command = tokio::process::Command::new("journalctl");
     command
@@ -833,11 +903,11 @@ pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
     };
     let output = tokio::time::timeout(Duration::from_secs(10), command.output())
         .await
-        .map_err(|_| ApiError::internal("读取日志超时"))?
+        .map_err(|_| ApiError::internal(t!("timed out reading logs", "读取日志超时")))?
         .map_err(|e| {
             ApiError::new(
                 StatusCode::NOT_IMPLEMENTED,
-                format!("无法执行 journalctl：{e}"),
+                tf!("cannot run journalctl: {e}", "无法执行 journalctl：{e}"),
             )
         })?;
     let mut page = parse_journal(&String::from_utf8_lossy(&output.stdout), after);
@@ -853,7 +923,13 @@ pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
 
 /// 关闭 tunnel 和面板自己。先把响应发回去再动手，否则浏览器收不到结果。
 pub async fn tunnel_off(State(state): State<Arc<AppState>>) -> StatusCode {
-    tracing::warn!("面板请求关闭 tunnel，面板即将停止");
+    tracing::warn!(
+        "{}",
+        t!(
+            "panel asked to shut down the tunnel, the panel is about to stop",
+            "面板请求关闭 tunnel，面板即将停止"
+        )
+    );
     let login_file = state.login_file.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -955,17 +1031,23 @@ pub async fn upgrade_status() -> ApiResult<Json<UpgradeView>> {
 pub async fn upgrade_start() -> ApiResult<StatusCode> {
     let view = upgrade_view(true).await?;
     if view.state == "running" {
-        return Err(ApiError::new(StatusCode::CONFLICT, "升级正在进行"));
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            t!("an upgrade is already in progress", "升级正在进行"),
+        ));
     }
     if !view.available {
         return Err(ApiError::bad_request(match view.error {
-            Some(e) => format!("无法确认最新版本：{e}"),
-            None => "已经是最新版本".to_owned(),
+            Some(e) => tf!(
+                "cannot determine the latest version: {e}",
+                "无法确认最新版本：{e}"
+            ),
+            None => t!("already on the latest version", "已经是最新版本").to_owned(),
         }));
     }
     blocking(upgrade::start_detached)
         .await?
         .map_err(ApiError::internal)?;
-    tracing::info!(from = upgrade::CURRENT, to = ?view.latest, "面板发起了版本升级");
+    tracing::info!(from = upgrade::CURRENT, to = ?view.latest, "{}", t!("upgrade started from the panel", "面板发起了版本升级"));
     Ok(StatusCode::ACCEPTED)
 }

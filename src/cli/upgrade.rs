@@ -16,6 +16,7 @@ use clap::Args;
 use crate::cli::service::{self, privileged, set_mode};
 use crate::cli::style;
 use crate::host::{PANEL_UNIT, UNIT_NAME};
+use crate::{t, tf};
 
 pub const REPO: &str = "binaryYuki/pawpulse";
 /// 当前二进制的版本号（不带 `v`）。
@@ -30,16 +31,16 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Args)]
 pub struct UpgradeArgs {
-    /// 只检查有没有新版本，不安装
+    /// Only check whether a newer version exists; do not install
     #[arg(long)]
     pub check: bool,
-    /// 安装指定版本（如 v0.3.1），缺省为最新发布。可以用来降级
+    /// Install a specific version (such as v0.3.1) instead of the latest release. Can be used to downgrade
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
-    /// 版本相同也重新安装
+    /// Reinstall even when the version is the same
     #[arg(long)]
     pub force: bool,
-    /// 装完不重启守护进程和面板
+    /// Do not restart the daemon and the panel afterwards
     #[arg(long)]
     pub no_restart: bool,
 }
@@ -151,20 +152,20 @@ pub async fn latest_tag() -> anyhow::Result<String> {
         .timeout(CHECK_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .context("初始化请求失败")?;
+        .context(t!("failed to set up the HTTP client", "初始化请求失败"))?;
     let url = format!("https://github.com/{REPO}/releases/latest");
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .context("查询最新版本失败（这台机器能访问 github.com 吗？）")?;
+    let response = client.get(&url).send().await.context(t!(
+        "failed to look up the latest version (can this machine reach github.com?)",
+        "查询最新版本失败（这台机器能访问 github.com 吗？）"
+    ))?;
     response
         .headers()
         .get(reqwest::header::LOCATION)
         .and_then(|v| v.to_str().ok())
         .and_then(tag_from_location)
         .with_context(|| {
-            format!(
+            tf!(
+                "could not get the latest version from {url} (HTTP {}): the repository may have no release yet",
                 "没能从 {url} 得到最新版本（HTTP {}）：仓库可能还没有发布过正式版",
                 response.status()
             )
@@ -179,17 +180,18 @@ async fn download(client: &reqwest::Client, url: &str) -> anyhow::Result<bytes::
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .with_context(|| format!("下载 {url} 失败"))?;
+        .with_context(|| tf!("failed to download {url}", "下载 {url} 失败"))?;
     response
         .bytes()
         .await
-        .with_context(|| format!("下载 {url} 中断"))
+        .with_context(|| tf!("download of {url} was interrupted", "下载 {url} 中断"))
 }
 
 /// 下载、校验并解出新二进制，返回它的临时路径（在 `dir` 里）和它自报的版本号。
 async fn fetch_binary(source: &Source, dir: &Path) -> anyhow::Result<(PathBuf, String)> {
     let asset = asset_name(std::env::consts::OS, std::env::consts::ARCH).with_context(|| {
-        format!(
+        tf!(
+            "no release package for {}/{}; build from source",
             "没有适用于 {}/{} 的发布包，请从源码构建",
             std::env::consts::OS,
             std::env::consts::ARCH
@@ -199,21 +201,29 @@ async fn fetch_binary(source: &Source, dir: &Path) -> anyhow::Result<(PathBuf, S
     let client = reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
-        .context("初始化下载失败")?;
+        .context(t!("failed to set up the downloader", "初始化下载失败"))?;
 
-    style::step(&format!("下载 {base}/{asset}"));
+    style::step(&tf!("Downloading {base}/{asset}", "下载 {base}/{asset}"));
     let archive = download(&client, &format!("{base}/{asset}")).await?;
     let sums = download(&client, &format!("{base}/SHA256SUMS")).await?;
-    let expected = expected_sha256(&String::from_utf8_lossy(&sums), asset)
-        .with_context(|| format!("SHA256SUMS 里没有 {asset}"))?;
+    let expected = expected_sha256(&String::from_utf8_lossy(&sums), asset).with_context(|| {
+        tf!(
+            "SHA256SUMS has no entry for {asset}",
+            "SHA256SUMS 里没有 {asset}"
+        )
+    })?;
     let actual = sha256_hex(&archive);
     if expected != actual {
-        bail!("校验和不一致（期望 {expected}，实际 {actual}），已中止");
+        bail!(tf!(
+            "checksum mismatch (expected {expected}, got {actual}); aborted",
+            "校验和不一致（期望 {expected}，实际 {actual}），已中止"
+        ));
     }
-    style::ok("校验和一致");
+    style::ok(t!("Checksum matches", "校验和一致"));
 
     let archive_path = dir.join(asset);
-    std::fs::write(&archive_path, &archive).context("写入临时文件失败")?;
+    std::fs::write(&archive_path, &archive)
+        .context(t!("failed to write the temporary file", "写入临时文件失败"))?;
     // 只解出 `pawpulse` 这一个成员：包里即使有别的路径也不会落盘。
     let status = Command::new("tar")
         .arg("-xzf")
@@ -222,28 +232,34 @@ async fn fetch_binary(source: &Source, dir: &Path) -> anyhow::Result<(PathBuf, S
         .arg(dir)
         .arg("pawpulse")
         .status()
-        .context("无法执行 tar")?;
+        .context(t!("cannot run tar", "无法执行 tar"))?;
     let binary = dir.join("pawpulse");
     if !status.success() || !binary.is_file() {
-        bail!("解压失败：压缩包里没有 pawpulse");
+        bail!(t!(
+            "extraction failed: the archive has no pawpulse binary",
+            "解压失败：压缩包里没有 pawpulse"
+        ));
     }
-    set_mode(&binary, 0o755).context("设置权限失败")?;
+    set_mode(&binary, 0o755).context(t!("failed to set permissions", "设置权限失败"))?;
 
-    let output = Command::new(&binary)
-        .arg("--version")
-        .output()
-        .context("新版本无法运行，已丢弃")?;
+    let output = Command::new(&binary).arg("--version").output().context(t!(
+        "the new binary cannot run; discarded",
+        "新版本无法运行，已丢弃"
+    ))?;
     let text = String::from_utf8_lossy(&output.stdout);
     let version = version_from_output(&text)
         .filter(|_| output.status.success())
-        .context("下载到的文件无法作为 pawpulse 运行，已丢弃")?
+        .context(t!(
+            "the downloaded file does not run as pawpulse; discarded",
+            "下载到的文件无法作为 pawpulse 运行，已丢弃"
+        ))?
         .to_owned();
     Ok((binary, version))
 }
 
 /// 用 `new` 替换 `dest`：先拷到同目录再 rename，正在运行的旧进程不受影响。
 fn replace_binary(new: &Path, dest: &Path) -> anyhow::Result<()> {
-    let what = format!("安装 {}", dest.display());
+    let what = tf!("install {}", "安装 {}", dest.display());
     let staged = dest.with_extension("pawpulse-new");
     let _ = std::fs::remove_file(&staged);
     let stage = || -> std::io::Result<()> {
@@ -263,12 +279,15 @@ fn replace_binary(new: &Path, dest: &Path) -> anyhow::Result<()> {
 /// 升级后还没重启的进程，Linux 会把它的 exe 报成 `… (deleted)`（旧 inode 已被 rename 顶掉）：
 /// 去掉这个后缀，指回新文件所在的位置。
 pub fn current_binary() -> anyhow::Result<PathBuf> {
-    let exe = std::env::current_exe().context("无法确定当前二进制的位置")?;
+    let exe = std::env::current_exe().context(t!(
+        "cannot determine the location of the current binary",
+        "无法确定当前二进制的位置"
+    ))?;
     let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
         Some(stripped) => PathBuf::from(stripped),
         None => exe,
     };
-    std::fs::canonicalize(&exe).with_context(|| format!("找不到 {}", exe.display()))
+    std::fs::canonicalize(&exe).with_context(|| tf!("cannot find {}", "找不到 {}", exe.display()))
 }
 
 /// 在面板的沙箱之外启动一次升级（临时 systemd 单元），立即返回。只升级到最新发布，不接受参数。
@@ -277,7 +296,11 @@ pub fn current_binary() -> anyhow::Result<PathBuf> {
 /// 所以不能是面板的子进程。日志在 `journalctl -u pawpulse-upgrade`。
 pub fn start_detached() -> Result<(), String> {
     if !service::has_systemd() {
-        return Err("这台机器没有 systemd，请在命令行运行 pawpulse upgrade".into());
+        return Err(t!(
+            "this machine has no systemd; run pawpulse upgrade on the command line",
+            "这台机器没有 systemd，请在命令行运行 pawpulse upgrade"
+        )
+        .into());
     }
     let exe = current_binary().map_err(|e| format!("{e:#}"))?;
     // 上次失败留下的同名单元会挡住新的；没有时这条命令失败，忽略。
@@ -295,12 +318,13 @@ pub fn start_detached() -> Result<(), String> {
         .arg(exe)
         .arg("upgrade")
         .output()
-        .map_err(|e| format!("无法执行 systemd-run：{e}"))?;
+        .map_err(|e| tf!("cannot run systemd-run: {e}", "无法执行 systemd-run：{e}"))?;
     if out.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
-    Err(format!(
+    Err(tf!(
+        "failed to start the upgrade: {}",
         "启动升级失败：{}",
         stderr.lines().last().unwrap_or_default().trim()
     ))
@@ -319,31 +343,44 @@ fn restart_units() {
             continue;
         }
         match service::systemctl_captured(&["try-restart", unit]) {
-            Ok(()) => style::ok(&format!("已重启 {unit}")),
-            Err(e) => style::warn(&format!("{e}；请手动执行 systemctl restart {unit}")),
+            Ok(()) => style::ok(&tf!("Restarted {unit}", "已重启 {unit}")),
+            Err(e) => style::warn(&tf!(
+                "{e}; run systemctl restart {unit} manually",
+                "{e}；请手动执行 systemctl restart {unit}"
+            )),
         }
     }
 }
 
 pub async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
     if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
-        bail!("这是容器部署：二进制在镜像里，升级请修改 DaemonSet 的镜像 tag");
+        bail!(t!(
+            "this is a container deployment: the binary is in the image; change the DaemonSet image tag to upgrade",
+            "这是容器部署：二进制在镜像里，升级请修改 DaemonSet 的镜像 tag"
+        ));
     }
     if let Some(tag) = &args.version
         && !is_valid_tag(tag)
     {
-        bail!("版本号 `{tag}` 无效（应形如 v0.3.1）");
+        bail!(tf!(
+            "invalid version `{tag}` (expected something like v0.3.1)",
+            "版本号 `{tag}` 无效（应形如 v0.3.1）"
+        ));
     }
 
     let source = match (mirror(), &args.version) {
         (Some(base), version) => {
             if version.is_some() {
-                style::warn(&format!("设置了 {BASE_URL_ENV}，--version 不起作用"));
+                style::warn(&tf!(
+                    "{BASE_URL_ENV} is set, so --version has no effect",
+                    "设置了 {BASE_URL_ENV}，--version 不起作用"
+                ));
             }
             if args.check {
-                bail!(
+                bail!(tf!(
+                    "with {BASE_URL_ENV} set, the mirror's version is not known in advance; run pawpulse upgrade directly",
                     "设置了 {BASE_URL_ENV} 时无法事先知道镜像里的版本，请直接运行 pawpulse upgrade"
-                );
+                ));
             }
             Source::Mirror(base)
         }
@@ -355,10 +392,14 @@ pub async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
         let newer = is_newer(CURRENT, tag);
         if args.check {
             match newer {
-                Some(true) => style::ok(&format!(
+                Some(true) => style::ok(&tf!(
+                    "New version {tag} available (current v{CURRENT}); run sudo pawpulse upgrade",
                     "有新版本 {tag}（当前 v{CURRENT}），运行 sudo pawpulse upgrade 升级"
                 )),
-                _ => style::ok(&format!("已是最新（当前 v{CURRENT}，最新发布 {tag}）")),
+                _ => style::ok(&tf!(
+                    "Up to date (current v{CURRENT}, latest release {tag})",
+                    "已是最新（当前 v{CURRENT}，最新发布 {tag}）"
+                )),
             }
             return Ok(());
         }
@@ -369,7 +410,8 @@ pub async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
             newer == Some(true)
         };
         if !wanted && !args.force {
-            style::ok(&format!(
+            style::ok(&tf!(
+                "Current v{CURRENT} needs no upgrade (target {tag}); add --force to reinstall",
                 "当前 v{CURRENT} 不需要升级（目标 {tag}）；要重新安装请加 --force"
             ));
             return Ok(());
@@ -379,16 +421,25 @@ pub async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
     let dest = current_binary()?;
     let dir = std::env::temp_dir().join(format!("pawpulse-upgrade-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).context("创建临时目录失败")?;
+    std::fs::create_dir(&dir).context(t!(
+        "failed to create the temporary directory",
+        "创建临时目录失败"
+    ))?;
     let fetched = fetch_binary(&source, &dir).await;
     let result = fetched.and_then(|(binary, version)| {
         if let Source::Release(tag) = &source
             && !same_version(&version, tag)
         {
-            bail!("下载到的二进制自报版本 {version}，与 {tag} 不符，已中止");
+            bail!(tf!(
+                "the downloaded binary reports version {version}, which does not match {tag}; aborted",
+                "下载到的二进制自报版本 {version}，与 {tag} 不符，已中止"
+            ));
         }
         if same_version(&version, CURRENT) && !args.force {
-            style::ok(&format!("镜像里的版本就是当前的 v{CURRENT}，没有改动"));
+            style::ok(&tf!(
+                "The mirror has the current version v{CURRENT}; nothing changed",
+                "镜像里的版本就是当前的 v{CURRENT}，没有改动"
+            ));
             return Ok(None);
         }
         replace_binary(&binary, &dest)?;
@@ -399,12 +450,16 @@ pub async fn run(args: UpgradeArgs) -> anyhow::Result<()> {
     let Some(version) = result? else {
         return Ok(());
     };
-    style::ok(&format!(
+    style::ok(&tf!(
+        "Installed v{version} (was v{CURRENT}) to {}",
         "已安装 v{version}（原 v{CURRENT}）到 {}",
         dest.display()
     ));
     if args.no_restart {
-        style::step("没有重启服务：sudo pawpulse service restart 后新版本才生效");
+        style::step(t!(
+            "Services not restarted: the new version takes effect after sudo pawpulse service restart",
+            "没有重启服务：sudo pawpulse service restart 后新版本才生效"
+        ));
     } else {
         restart_units();
     }

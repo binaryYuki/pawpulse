@@ -7,12 +7,13 @@
 pub mod api;
 pub mod auth;
 
+use crate::{t, tf};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderValue};
@@ -33,13 +34,13 @@ const CONNECT_RETRY: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Args)]
 pub struct PanelArgs {
-    /// 监听地址，必须是回环地址
+    /// Listen address; must be a loopback address
     #[arg(long, env = "PAWPULSE_PANEL_LISTEN", default_value = host::PANEL_LISTEN)]
     pub listen: SocketAddr,
-    /// 待使用的登录 token 记录文件
+    /// File holding the pending login token
     #[arg(long, default_value = host::LOGIN_TOKEN_FILE, hide = true)]
     pub login_file: PathBuf,
-    /// 守护进程的环境文件
+    /// The daemon's environment file
     #[arg(long, default_value = host::ENV_FILE, hide = true)]
     pub env_file: PathBuf,
 }
@@ -110,9 +111,9 @@ async fn connect_cluster(state: Arc<AppState>) {
                 .next()
                 .unwrap_or_default()
                 .to_owned(),
-            Err(_) => "连接集群超时".to_owned(),
+            Err(_) => t!("timed out connecting to the cluster", "连接集群超时").to_owned(),
         };
-        tracing::warn!(%error, "连接集群失败，稍后重试");
+        tracing::warn!(%error, "{}", t!("failed to connect to the cluster, will retry", "连接集群失败，稍后重试"));
         state.set_cluster(Cluster::Failed(error));
         tokio::time::sleep(CONNECT_RETRY).await;
     }
@@ -143,7 +144,11 @@ async fn static_file(request: Request) -> Response {
     }
     let path = request.uri().path();
     if path.starts_with("/api/") {
-        return api::ApiError::new(StatusCode::NOT_FOUND, "没有这个接口").into_response();
+        return api::ApiError::new(
+            StatusCode::NOT_FOUND,
+            t!("no such endpoint", "没有这个接口"),
+        )
+        .into_response();
     }
     if let Some((_, content_type, body)) = ASSETS.iter().find(|(p, ..)| *p == path) {
         // 文件名不带 hash，靠 index.html 里的 ?v= 换版本；这里让浏览器每次都重新验证。
@@ -193,14 +198,29 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
     if path.starts_with("/api/") {
         let safe = matches!(*request.method(), Method::GET | Method::HEAD);
         if !safe && request.headers().get(CSRF_HEADER).is_none() {
-            return api::ApiError::new(StatusCode::FORBIDDEN, "缺少 X-PawPulse-CSRF 请求头")
-                .into_response();
+            return api::ApiError::new(
+                StatusCode::FORBIDDEN,
+                t!(
+                    "missing X-PawPulse-CSRF header",
+                    "缺少 X-PawPulse-CSRF 请求头"
+                ),
+            )
+            .into_response();
         }
         let authed = session_cookie(request.headers())
             .is_some_and(|token| state.sessions.valid(token, Instant::now()));
-        if path != "/api/login" && !authed {
-            return api::ApiError::new(StatusCode::UNAUTHORIZED, "未登录或会话已过期")
-                .into_response();
+        // 登录页在有会话之前就要知道界面语言；只放行 GET，只返回 en/cn。
+        let public =
+            (path == "/api/login") || (path == "/api/lang" && *request.method() == Method::GET);
+        if !public && !authed {
+            return api::ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                t!(
+                    "not logged in or the session has expired",
+                    "未登录或会话已过期"
+                ),
+            )
+            .into_response();
         }
     }
     let is_api = path.starts_with("/api/");
@@ -226,6 +246,7 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/api/lang", get(api::lang))
         .route("/api/login", post(api::login))
         .route("/api/logout", post(api::logout))
         .route("/api/session", get(api::session))
@@ -268,10 +289,11 @@ async fn shutdown_signal() {
 pub async fn run(args: PanelArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     if !args.listen.ip().is_loopback() {
-        bail!(
+        return Err(anyhow::anyhow!(tf!(
+            "the panel only listens on loopback addresses (got {}). To reach it from elsewhere, use `pawpulse tunnel` or SSH port forwarding",
             "面板只允许监听回环地址（给的是 {}）。要从别处访问，请用 `pawpulse tunnel` 或 SSH 端口转发",
             args.listen
-        );
+        )));
     }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -287,13 +309,22 @@ pub async fn run(args: PanelArgs) -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
-        .with_context(|| format!("无法监听 {}", args.listen))?;
-    tracing::info!(listen = %args.listen, "面板已启动");
+        .with_context(|| tf!("cannot listen on {}", "无法监听 {}", args.listen))?;
+    tracing::info!(listen = %args.listen, "{}", t!("panel started", "面板已启动"));
     if std::io::stderr().is_terminal() {
-        eprintln!("登录需要一次性 token：另开一个终端运行 sudo pawpulse tunnel token");
+        eprintln!(
+            "{}",
+            t!(
+                "login needs a one-time token: run sudo pawpulse tunnel token in another terminal",
+                "登录需要一次性 token：另开一个终端运行 sudo pawpulse tunnel token"
+            )
+        );
     }
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("面板服务异常退出")
+        .context(t!(
+            "the panel server exited unexpectedly",
+            "面板服务异常退出"
+        ))
 }

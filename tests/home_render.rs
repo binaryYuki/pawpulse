@@ -41,6 +41,7 @@ fn view(ns: &str, name: &str, ready: usize, desired: usize, readiness: bool) -> 
 }
 
 fn app() -> App {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     let env = HostEnv::from_vars(HashMap::from([
         ("CLUSTER".to_owned(), "lon1".to_owned()),
         ("NODE_NAME".to_owned(), "node-a".to_owned()),
@@ -82,6 +83,7 @@ fn app() -> App {
 
 /// 渲染一帧，返回屏幕上的文本（每行去掉行尾空白）。
 fn draw(app: &mut App, width: u16, height: u16) -> String {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
     let buffer = terminal.backend().buffer();

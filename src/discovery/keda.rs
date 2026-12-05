@@ -11,6 +11,7 @@
 //! 只读（list / watch）这两种对象，不读 `TriggerAuthentication`，也不读 Secret。
 //! trigger 的 metadata 里可能有连接串，反序列化时只取 `interceptorRoute` 一个键，其余不进内存。
 
+use crate::t;
 use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -486,14 +487,24 @@ async fn supervise(client: kube::Client, notify: Arc<Notify>, tx: watch::Sender<
                 .await;
                 if matches!(synced, Ok((Ok(()), Ok(())))) {
                     info!(
-                        "检测到 KEDA HTTP Add-on：由它伸缩的 Service 空闲缩到 0 时按 scaled_to_zero 策略上报"
+                        "{}",
+                        t!(
+                            "KEDA HTTP Add-on detected: Services it scales are reported per the scaled_to_zero policy when idle at zero",
+                            "检测到 KEDA HTTP Add-on：由它伸缩的 Service 空闲缩到 0 时按 scaled_to_zero 策略上报"
+                        )
                     );
                     running = Some(tasks);
                     last_absent = None;
                     tx.send_replace(Keda::Watching(Stores { objects, routes }));
                     notify.notify_one();
                 } else {
-                    warn!("KEDA 对象首次同步超时，稍后重试");
+                    warn!(
+                        "{}",
+                        t!(
+                            "timed out on the first sync of KEDA objects, will retry",
+                            "KEDA 对象首次同步超时，稍后重试"
+                        )
+                    );
                     tasks.iter().for_each(JoinHandle::abort);
                     publish_absent(&tx, &notify, Absent::Unreachable);
                 }
@@ -507,14 +518,29 @@ async fn supervise(client: kube::Client, notify: Arc<Notify>, tx: watch::Sender<
                 if last_absent != Some(absent) {
                     match absent {
                         Absent::NotInstalled => info!(
-                            "未检测到 KEDA HTTP Add-on：没有后端 Pod 的 Service 一律按异常处理"
+                            "{}",
+                            t!(
+                                "KEDA HTTP Add-on not detected: Services with no backend Pods are treated as unhealthy",
+                                "未检测到 KEDA HTTP Add-on：没有后端 Pod 的 Service 一律按异常处理"
+                            )
                         ),
                         Absent::Forbidden => warn!(
-                            "无权读取 keda.sh / http.keda.sh 的对象，KEDA 支持未启用：没有后端 Pod 的 Service 一律按异常处理。\
-                             集群装了 KEDA 的话请重新 apply PawPulse 的 RBAC 清单"
+                            "{}",
+                            t!(
+                                "not allowed to read keda.sh / http.keda.sh objects, KEDA support is off: Services with no backend Pods are treated as unhealthy. \
+                                 If KEDA is installed, re-apply PawPulse's RBAC manifest",
+                                "无权读取 keda.sh / http.keda.sh 的对象，KEDA 支持未启用：没有后端 Pod 的 Service 一律按异常处理。\
+                                 集群装了 KEDA 的话请重新 apply PawPulse 的 RBAC 清单"
+                            )
                         ),
                         Absent::Unreachable => {
-                            warn!("检测 KEDA 时访问 apiserver 出错，稍后重试")
+                            warn!(
+                                "{}",
+                                t!(
+                                    "apiserver error while detecting KEDA, will retry",
+                                    "检测 KEDA 时访问 apiserver 出错，稍后重试"
+                                )
+                            )
                         }
                     }
                     last_absent = Some(absent);

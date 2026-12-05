@@ -176,6 +176,9 @@ export function mockApi(): Plugin {
         const method = req.method ?? 'GET';
         const authed = process.env.MOCK_AUTO_AUTH === '1' || (req.headers.cookie ?? '').includes(COOKIE);
 
+        // 语言探测：无需登录，与 /api/login 一样在鉴权之前处理。
+        if (path === '/api/lang' && method === 'GET') return json(res, 200, { lang: 'en' });
+
         if (method !== 'GET' && (req.headers['x-pawpulse-csrf'] !== '1' || !String(req.headers['content-type'] ?? '').includes('application/json'))) {
           return fail(res, 403, '缺少 CSRF 请求头');
         }

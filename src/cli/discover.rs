@@ -17,40 +17,38 @@ use crate::model::{
     DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, ProbeKind, ProbeMode, ProbeSpec,
     ScaledToZero, Scheme, ServicePort, ServiceRef, ServiceView, SinkKind, Target,
 };
+use crate::{t, tf};
 
 #[derive(Debug, Clone, Args)]
 pub struct DiscoverArgs {
-    /// 输出的 ConfigMap 清单文件
+    /// ConfigMap manifest file to write
     #[arg(long, short, default_value = "targets.yaml")]
     pub output: PathBuf,
-    /// 已有的 targets 文件（ConfigMap 清单或纯 targets.yaml）；其中的条目会被预选并原样保留。
-    /// 缺省时如果 --output 指向的文件已存在就用它。
+    /// Existing targets file (ConfigMap manifest or plain targets.yaml); its entries are preselected and kept as they are. Defaults to the --output file if that already exists.
     #[arg(long)]
     pub existing: Option<PathBuf>,
-    /// ConfigMap 所在 namespace
+    /// Namespace of the ConfigMap
     #[arg(long, default_value = "pawpulse")]
     pub namespace: String,
-    /// ConfigMap 名
+    /// Name of the ConfigMap
     #[arg(long, default_value = "pawpulse-targets")]
     pub name: String,
-    /// 只打印发现结果，不选择、不写文件
+    /// Only print what was discovered; no selection, no file written
     #[arg(long)]
     pub dry_run: bool,
-    /// 只检查不生成：已有 targets 文件里只要有后端没配 readinessProbe 的 Service 就以非零状态退出。
-    /// 适合放进 CI。
+    /// Check only, write nothing: exit non-zero if any Service in the existing targets file has backends without a readinessProbe. Meant for CI.
     #[arg(long, conflicts_with_all = ["dry_run", "select"])]
     pub check: bool,
-    /// 跳过交互，直接选中这些 Service（逗号分隔的 ns/name）
+    /// Skip the prompt and select these Services (comma-separated ns/name)
     #[arg(long, value_delimiter = ',')]
     pub select: Option<Vec<ServiceRef>>,
-    /// 新增条目默认使用的 sink
+    /// Sinks used by newly added entries
     #[arg(long, value_delimiter = ',', default_value = "betterstack", value_parser = parse_sink)]
     pub sinks: Vec<SinkKind>,
-    /// 访问集群用的 kubeconfig。缺省依次尝试 KUBECONFIG、守护进程的环境文件、~/.kube/config、
-    /// k3s / rke2 / kubeadm / microk8s 的管理员 kubeconfig
+    /// Kubeconfig for the cluster. By default tries KUBECONFIG, the daemon's environment file, ~/.kube/config, then the admin kubeconfig of k3s / rke2 / kubeadm / microk8s
     #[arg(long)]
     pub kubeconfig: Option<PathBuf>,
-    /// 等待集群首次同步的超时秒数
+    /// Seconds to wait for the first cluster sync
     #[arg(long, default_value_t = 30)]
     pub sync_timeout: u64,
 }
@@ -59,7 +57,10 @@ fn parse_sink(s: &str) -> Result<SinkKind, String> {
     match s {
         "betterstack" => Ok(SinkKind::Betterstack),
         "pulsetic" => Ok(SinkKind::Pulsetic),
-        other => Err(format!("未知 sink `{other}`，可选 betterstack、pulsetic")),
+        other => Err(tf!(
+            "unknown sink `{other}`, choose betterstack or pulsetic",
+            "未知 sink `{other}`，可选 betterstack、pulsetic"
+        )),
     }
 }
 
@@ -90,7 +91,9 @@ fn violation_message(bad: &[ServiceRef]) -> String {
         .map(|s| format!("  - {s}"))
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
+    tf!(
+        "These Services have backend Pods without a readinessProbe and cannot be monitored:\n{list}\n\
+         Add a readinessProbe to the workload first (at least one container per Pod), then run again.",
         "以下 Service 的后端 Pod 没有配置 readinessProbe，不能纳管：\n{list}\n\
          请先给对应工作负载加上 readinessProbe（每个 Pod 至少一个容器），再重新运行。"
     )
@@ -156,23 +159,34 @@ impl fmt::Display for Row {
                     ProbeKind::Tcp { port } => format!("tcp :{port}"),
                 };
                 match spec.mode {
-                    ProbeMode::OnFailure => format!("就绪数为零时探测 {what}"),
-                    ProbeMode::Always => format!("持续探测 {what}"),
+                    ProbeMode::OnFailure => tf!(
+                        "probe {what} when no backend is ready",
+                        "就绪数为零时探测 {what}"
+                    ),
+                    ProbeMode::Always => tf!("probe {what} continuously", "持续探测 {what}"),
                 }
             }
-            None => "仅看就绪后端数（无端口）".to_owned(),
+            None => t!(
+                "ready backend count only (no ports)",
+                "仅看就绪后端数（无端口）"
+            )
+            .to_owned(),
         };
         let note = if self.pods == 0 {
-            "  [无后端 Pod]"
+            t!("  [no backend Pods]", "  [无后端 Pod]")
         } else if self.missing_readiness_probe {
-            "  [✗ 未配 readinessProbe，不能纳管]"
+            t!(
+                "  [✗ no readinessProbe, cannot be monitored]",
+                "  [✗ 未配 readinessProbe，不能纳管]"
+            )
         } else {
             ""
         };
         write!(
             f,
-            "{:<44} 端口 {:<16} Pod {:<3} {:<28} {}{}",
+            "{:<44} {} {:<16} Pod {:<3} {:<28} {}{}",
             self.service.to_string(),
+            t!("ports", "端口"),
             ports,
             self.pods,
             self.workload,
@@ -229,9 +243,12 @@ pub fn build_targets(
             out.push((*t).clone());
             continue;
         }
-        let view = snapshot
-            .get(service)
-            .ok_or_else(|| format!("集群里没有 Service `{service}`"))?;
+        let view = snapshot.get(service).ok_or_else(|| {
+            tf!(
+                "Service `{service}` not found in the cluster",
+                "集群里没有 Service `{service}`"
+            )
+        })?;
         out.push(Target {
             service: service.clone(),
             // 没有端口的 Service 不生成探测，只看就绪后端数。
@@ -311,7 +328,12 @@ fn yaml_quote(s: &str) -> String {
 
 /// 渲染完整的 ConfigMap 清单。
 pub fn render_configmap(targets: &[Target], name: &str, namespace: &str) -> String {
-    let mut s = format!(
+    let mut s = tf!(
+        "# Generated by `pawpulse discover`. Up/Down is decided by the number of ready backends on this node; the probe only runs\n\
+         # when that number is zero, to explain why. Backends must have a readinessProbe: a Service without one cannot be monitored and is reported Down at runtime.\n\
+         # You can edit probe / down_after / scaled_to_zero / sinks by hand; existing entries are kept as they are when you run discover again.\n\
+         apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n  namespace: {namespace}\n\
+         data:\n  {TARGETS_KEY}: |\n",
         "# 由 `pawpulse discover` 生成。Up/Down 默认由本节点就绪后端数决定；probe 只在就绪数为零时运行，\n\
          # 用来说明原因。后端必须配 readinessProbe，没配的 Service 不能纳管，运行时会报 Down。\n\
          # 可以手工调整 probe / down_after / scaled_to_zero / sinks，再次运行 discover 时已有条目会原样保留。\n\
@@ -327,11 +349,17 @@ pub fn render_configmap(targets: &[Target], name: &str, namespace: &str) -> Stri
 }
 
 fn load_existing(path: &Path) -> anyhow::Result<Vec<Target>> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| tf!("failed to read {}", "读取 {} 失败", path.display()))?;
     let inner =
         extract_targets_yaml(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    parse_targets(&inner).with_context(|| format!("{} 里的 targets 无效", path.display()))
+    parse_targets(&inner).with_context(|| {
+        tf!(
+            "invalid targets in {}",
+            "{} 里的 targets 无效",
+            path.display()
+        )
+    })
 }
 
 pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
@@ -339,7 +367,9 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
     // 在连集群、弹出选择界面之前就拦住，而不是等到最后才因解析失败报错。
     if args.output.exists() && !args.check && !args.dry_run {
         load_existing(&args.output).with_context(|| {
-            format!(
+            tf!(
+                "{} given with -o already exists but is not a targets file; -o is the output file to write (it will be overwritten), \
+                 use --kubeconfig for the kubeconfig that reaches the cluster",
                 "-o 指定的 {} 已经存在，但不是 targets 文件；-o 是要写入的输出文件（会被覆盖），\
                  访问集群用的 kubeconfig 请用 --kubeconfig",
                 args.output.display()
@@ -356,12 +386,18 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
                 return Ok(s);
             }
             if rx.changed().await.is_err() {
-                bail!("发现模块在首次同步前退出");
+                bail!(t!(
+                    "the discovery module exited before the first sync",
+                    "发现模块在首次同步前退出"
+                ));
             }
         }
     })
     .await
-    .context("等待集群首次同步超时（检查 kubeconfig 和 list 权限）")??;
+    .context(t!(
+        "timed out waiting for the first cluster sync (check the kubeconfig and list permissions)",
+        "等待集群首次同步超时（检查 kubeconfig 和 list 权限）"
+    ))??;
     drop(rx);
 
     let rows = rows(&snapshot);
@@ -369,7 +405,10 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
         for row in &rows {
             println!("{row}");
         }
-        eprintln!("共 {} 个 Service", rows.len());
+        eprintln!(
+            "{}",
+            tf!("{} Services in total", "共 {} 个 Service", rows.len())
+        );
         return Ok(());
     }
 
@@ -383,24 +422,36 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
     };
     for t in &existing {
         if !snapshot.contains_key(&t.service) {
-            eprintln!("警告：已有条目 {} 在集群里找不到对应的 Service", t.service);
+            eprintln!(
+                "{}",
+                tf!(
+                    "warning: existing entry {} has no matching Service in the cluster",
+                    "警告：已有条目 {} 在集群里找不到对应的 Service",
+                    t.service
+                )
+            );
         }
     }
 
     if args.check {
         let Some(path) = &existing_path else {
-            bail!(
+            bail!(t!(
+                "--check needs an existing targets file (--existing, or an --output file that already exists)",
                 "--check 需要一个已有的 targets 文件（--existing，或 --output 指向的文件已存在）"
-            );
+            ));
         };
         let bad = violations(&snapshot, existing.iter().map(|t| &t.service));
         if !bad.is_empty() {
             bail!(violation_message(&bad));
         }
         eprintln!(
-            "检查通过：{} 里的 {} 个 target 后端都配置了 readinessProbe。",
-            path.display(),
-            existing.len()
+            "{}",
+            tf!(
+                "Check passed: the backends of all {1} targets in {0} have a readinessProbe.",
+                "检查通过：{} 里的 {} 个 target 后端都配置了 readinessProbe。",
+                path.display(),
+                existing.len()
+            )
         );
         return Ok(());
     }
@@ -415,18 +466,29 @@ pub async fn run(args: DiscoverArgs) -> anyhow::Result<()> {
     let manifest = render_configmap(&targets, &args.name, &args.namespace);
 
     // 写文件前回读自检：生成的内容必须能被 run 侧的解析器接受，且语义不变。
-    let inner = extract_targets_yaml(&manifest).map_err(|e| anyhow::anyhow!("自检失败: {e}"))?;
-    let reparsed = parse_targets(&inner).context("自检失败：生成的 targets 无法通过校验")?;
+    let inner = extract_targets_yaml(&manifest)
+        .map_err(|e| anyhow::anyhow!(tf!("self-check failed: {e}", "自检失败: {e}")))?;
+    let reparsed = parse_targets(&inner).context(t!(
+        "self-check failed: the generated targets do not pass validation",
+        "自检失败：生成的 targets 无法通过校验"
+    ))?;
     if reparsed != targets {
-        bail!("自检失败：生成的 targets 回读后与预期不一致");
+        bail!(t!(
+            "self-check failed: the generated targets do not match what was expected when read back",
+            "自检失败：生成的 targets 回读后与预期不一致"
+        ));
     }
 
     std::fs::write(&args.output, manifest)
-        .with_context(|| format!("写入 {} 失败", args.output.display()))?;
+        .with_context(|| tf!("failed to write {}", "写入 {} 失败", args.output.display()))?;
     eprintln!(
-        "已写入 {}（{} 个 target）。下一步：为每个 target 建心跳并填写 heartbeats.yaml，然后运行 `pawpulse check`。",
-        args.output.display(),
-        targets.len()
+        "{}",
+        tf!(
+            "Wrote {} ({} targets). Next: create a heartbeat for each target and fill in heartbeats.yaml, then run `pawpulse check`.",
+            "已写入 {}（{} 个 target）。下一步：为每个 target 建心跳并填写 heartbeats.yaml，然后运行 `pawpulse check`。",
+            args.output.display(),
+            targets.len()
+        )
     );
     Ok(())
 }
@@ -440,13 +502,22 @@ async fn prompt(rows: Vec<Row>, existing: &[Target]) -> anyhow::Result<Vec<Servi
         .map(|(i, _)| i)
         .collect();
     let chosen = tokio::task::spawn_blocking(move || {
-        inquire::MultiSelect::new("选择要监控的 Service（空格选中，回车确认）", rows)
-            .with_default(&defaults)
-            .with_page_size(20)
-            .prompt()
+        inquire::MultiSelect::new(
+            t!(
+                "Select the Services to monitor (space to select, enter to confirm)",
+                "选择要监控的 Service（空格选中，回车确认）"
+            ),
+            rows,
+        )
+        .with_default(&defaults)
+        .with_page_size(20)
+        .prompt()
     })
     .await
-    .context("交互任务异常结束")?
-    .context("选择被取消")?;
+    .context(t!(
+        "the interactive task ended unexpectedly",
+        "交互任务异常结束"
+    ))?
+    .context(t!("selection cancelled", "选择被取消"))?;
     Ok(chosen.into_iter().map(|r| r.service).collect())
 }

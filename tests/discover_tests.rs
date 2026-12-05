@@ -178,6 +178,7 @@ mod discover {
 
     #[test]
     fn generated_manifest_matches_expected_and_parses() {
+        pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
         let selected = [
             sref("yugabyte/yb-tserver"),
             sref("mx-space/mx-server"),
@@ -220,6 +221,7 @@ data:
     /// 强制要求 readinessProbe（D9）。
     #[test]
     fn services_without_readiness_probe_are_refused() {
+        pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
         let s = snapshot();
         assert!(missing_readiness_probe(&s[&sref("shop/mapped")]));
         assert!(!missing_readiness_probe(&s[&sref("mx-space/mx-server")]));

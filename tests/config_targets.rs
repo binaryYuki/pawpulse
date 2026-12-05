@@ -131,6 +131,7 @@ targets:
 
     /// 断言解析失败且错误信息包含全部片段。
     fn rejects(yaml: &str, needles: &[&str]) {
+        pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
         let err = parse_targets(yaml).expect_err("应被拒绝").to_string();
         for n in needles {
             assert!(err.contains(n), "错误信息 {err:?} 应包含 {n:?}");

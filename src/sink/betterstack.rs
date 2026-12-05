@@ -4,6 +4,7 @@
 //! Down -> `POST <url>/fail`，body = reason（decisions Q4：上线前需人工验证，必要时改成 `/1`）
 //! Unknown -> 不发请求
 
+use crate::t;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,7 +61,7 @@ impl Sink for BetterStackHeartbeat {
                 .map(|s| s.expose().trim_end_matches('/').to_owned())
         };
         let Some(url) = url else {
-            tracing::warn!(service = %target.service, sink = "betterstack", "心跳文件中没有该 service 的 URL，跳过");
+            tracing::warn!(service = %target.service, sink = "betterstack", "{}", t!("no URL for this service in the heartbeats file, skipping", "心跳文件中没有该 service 的 URL，跳过"));
             return Ok(());
         };
         let service = target.service.to_string();

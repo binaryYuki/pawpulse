@@ -165,6 +165,19 @@ D8 把 Up/Down 交给 Pod 的 Ready 条件，没配 readinessProbe 的服务 Rea
 
 验证：在 macOS 上对 GitHub 跑了 `--check`，对本地 HTTP 镜像跑了"版本相同不改动 / `--force` 替换 / 校验和不符中止"。没有验证：Linux 上重启单元的那一步、面板经 `systemd-run` 发起的整条链路。
 
+### D15. 界面中英双语，默认英文（2026-12-05，用户要求）
+
+用户要求：增加英文版本并允许切换；装中文版要带 `--lang cn`，或者事后 `pawpulse set language`。
+
+- **默认英文。** 这是对已有安装的行为变化：升级后界面变成英文，要中文需执行一次 `sudo pawpulse set language cn`。
+- **语言来源**，先找到的生效：环境变量 `PAWPULSE_LANG` → 全机设置 `/etc/pawpulse/lang` → 用户设置 `~/.config/pawpulse/lang` → 英文。全机设置单独一个文件，不放进 `pawpulse.env`：后者是否存在代表"装没装守护进程"，`service install` 也只在它不存在时才写入 CLUSTER 等初值。
+- **`pawpulse set language <en|cn>`**：能写 `/etc/pawpulse` 就写全机设置，否则写用户设置并提示。守护进程和面板在启动时读一次，在运行的要重启。
+- **`install.sh --lang <en|cn>`**：脚本自己的提示也跟着换，装完调用 `pawpulse set language`。
+- **文案的写法**：两种语言并排写在用到它的地方，`t!("English", "中文")` / `tf!(…)`（`src/i18n`）。没有引入资源文件或 i18n 库：文案量不大，并排放便于对照。命令行帮助是例外：clap 的帮助来自文档注释（英文），中文按英文原文查表（`i18n::help_cn`），有测试保证每一条都查得到。
+- **面板**：服务端语言通过无需登录的 `GET /api/lang` 给出；浏览器里可以另选（存 `localStorage`，只影响当前浏览器，切换时整页刷新）。接口返回的错误信息跟随服务端语言。
+- **不翻译**：上报给监控平台的失败原因、指标名、日志字段名、配置文件的键。代码注释仍是中文。
+- 测试里断言中文文案的用例开头调用 `i18n::set(Lang::Cn)`；语言是进程级的，测试并行运行，所以测试里不设英文。
+
 ## 待确认（需要人来验证或决定）
 
 ### Q1. Pulsetic 是否有创建心跳的 API、是否有显式失败端点

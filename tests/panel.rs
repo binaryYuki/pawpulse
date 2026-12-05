@@ -283,6 +283,7 @@ fn heartbeats_render_round_trips() {
 
 #[test]
 fn plan_heartbeat_sets_clears_and_keeps_the_rest() {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     let hb = parse_heartbeats(HEARTBEATS).unwrap();
     let text = plan_heartbeat(
         hb.clone(),
@@ -334,6 +335,7 @@ fn plan_heartbeat_sets_clears_and_keeps_the_rest() {
 
 #[test]
 fn plan_scaled_to_zero_changes_one_target_and_keeps_the_file_format() {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     use pawpulse::cli::target::plan_scaled_to_zero;
     use pawpulse::model::ScaledToZero;
 
@@ -387,6 +389,7 @@ fn mask_hides_the_secret_part() {
 
 #[test]
 fn plan_targets_rejects_bad_input() {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     let snapshot = HashMap::new();
     let sinks = [SinkKind::Betterstack];
     assert!(
@@ -404,6 +407,7 @@ fn plan_targets_rejects_bad_input() {
 
 #[test]
 fn check_report_groups_items_and_counts_failures() {
+    pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
     let report = build_report(vec![
         Emit::Section("环境"),
         Emit::Item(Item::new(Level::Ok, "a")),
@@ -448,6 +452,7 @@ struct Panel {
 
 impl Panel {
     async fn start(name: &str) -> Self {
+        pawpulse::i18n::set(pawpulse::i18n::Lang::Cn);
         let dir = TempDir::new(name);
         std::fs::write(
             dir.path("pawpulse.env"),
@@ -573,6 +578,22 @@ async fn api_requires_session_and_csrf_header() {
             .starts_with("text/javascript")
     );
     assert_eq!(get("/assets/nope.js").await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn lang_endpoint_is_public_and_other_endpoints_stay_guarded() {
+    let panel = Panel::start("lang").await;
+    let get = |path: &str| panel.client.get(format!("{}{path}", panel.base)).send();
+
+    let lang = get("/api/lang").await.unwrap();
+    assert_eq!(lang.status(), 200);
+    let body: serde_json::Value = lang.json().await.unwrap();
+    assert_eq!(body["lang"], pawpulse::i18n::lang().as_str());
+    assert!(matches!(body["lang"].as_str(), Some("en" | "cn")));
+
+    assert_eq!(get("/api/overview").await.unwrap().status(), 401);
+    // 只放行 GET：别的方法仍要求会话（带了自定义头，才能确认是会话把它挡住）。
+    assert_eq!(panel.post("/api/lang").send().await.unwrap().status(), 401);
 }
 
 #[tokio::test]

@@ -95,6 +95,39 @@ fn unit_file_runs_the_agent_with_the_env_file() {
 }
 
 #[test]
+fn generated_templates_only_localize_comment_lines() {
+    // 注释文字按界面语言生成，其余行必须与语言无关：固定住非注释行，
+    // 无论当前是哪种语言都应一致。
+    let non_comment = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let env = render_env("lon1", Some("node-a"), Path::new("/k"));
+    assert_eq!(
+        non_comment(&env),
+        [
+            "CLUSTER=lon1",
+            "NODE_NAME=node-a",
+            "KUBECONFIG=/k",
+            "TARGETS_FILE=/etc/pawpulse/targets.yaml",
+            "HEARTBEATS_FILE=/etc/pawpulse/heartbeats.yaml",
+            "LOG_FORMAT=text",
+        ]
+    );
+    let unit = render_unit("/usr/local/bin/pawpulse", "/etc/pawpulse/pawpulse.env");
+    let lines = non_comment(&unit);
+    assert_eq!(lines.first().map(String::as_str), Some("[Unit]"));
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("WantedBy=multi-user.target")
+    );
+    assert!(lines.contains(&"MemoryMax=128M".to_owned()));
+    assert!(lines.contains(&"TimeoutStopSec=15".to_owned()));
+}
+
+#[test]
 fn systemctl_show_output_maps_to_status() {
     assert_eq!(
         parse_systemctl_show(
