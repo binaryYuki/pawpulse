@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use crate::{t, tf};
+
 pub const UNIT_NAME: &str = "pawpulse.service";
 pub const UNIT_PATH: &str = "/etc/systemd/system/pawpulse.service";
 pub const BIN_PATH: &str = "/usr/local/bin/pawpulse";
@@ -141,21 +143,34 @@ pub async fn kube_client(kubeconfig: Option<&Path>) -> anyhow::Result<kube::Clie
                 while let Some(source) = cause.source() {
                     cause = source;
                 }
-                anyhow::anyhow!("读取 kubeconfig {} 失败：{cause}", path.display())
+                anyhow::anyhow!(tf!(
+                    "failed to read kubeconfig {}: {cause}",
+                    "读取 kubeconfig {} 失败：{cause}",
+                    path.display()
+                ))
             })?;
             kube::Config::from_custom_kubeconfig(file, &kube::config::KubeConfigOptions::default())
                 .await
-                .with_context(|| format!("kubeconfig {} 无效", path.display()))?
+                .with_context(|| {
+                    tf!(
+                        "kubeconfig {} is invalid",
+                        "kubeconfig {} 无效",
+                        path.display()
+                    )
+                })?
         }
         // kube 的原始报错会把每种来源各说一遍，又长又重复；这里只留结论和怎么办。
         None => kube::Config::infer().await.map_err(|_| {
-            anyhow::anyhow!(
+            anyhow::anyhow!(t!(
+                "no kubeconfig found: KUBECONFIG is not set, ~/.kube/config does not exist, and not running in a cluster.\n\
+                 Pass --kubeconfig <path>, for k3s: --kubeconfig /etc/rancher/k3s/k3s.yaml",
                 "找不到 kubeconfig：没有设置 KUBECONFIG，~/.kube/config 不存在，也不在集群内。\n\
                  请用 --kubeconfig <路径> 指定，例如 k3s 是 --kubeconfig /etc/rancher/k3s/k3s.yaml"
-            )
+            ))
         })?,
     };
-    kube::Client::try_from(config).context("建立 kube 连接失败")
+    kube::Client::try_from(config)
+        .context(t!("failed to create the kube client", "建立 kube 连接失败"))
 }
 
 /// 人在终端里敲命令（discover、check、首页）时用哪份 kubeconfig。返回 `None` 表示交给 kube
@@ -262,7 +277,8 @@ pub fn daemon_can_read(path: &Path) -> Result<(), String> {
         if let Ok(meta) = std::fs::metadata(path) {
             let world_readable = meta.mode() & 0o004 != 0;
             if meta.uid() != 0 && !world_readable {
-                return Err(format!(
+                return Err(tf!(
+                    "{} is not owned by root and not world-readable, so the daemon cannot read it; run sudo chown root:root {}",
                     "{} 的属主不是 root 且不对所有人可读，守护进程读不了它；请执行 sudo chown root:root {}",
                     path.display(),
                     path.display()

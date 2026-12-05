@@ -5,6 +5,7 @@ pub mod index;
 pub mod keda;
 pub mod prune;
 
+use crate::t;
 use std::fmt::Debug;
 use std::pin::pin;
 use std::sync::Arc;
@@ -92,7 +93,7 @@ pub(crate) async fn drive<K>(
         match ev {
             Ok(_) => notify.notify_one(),
             Err(e) => {
-                warn!(kind = std::any::type_name::<K>(), error = %e, "发现 watcher 出错，将退避重试")
+                warn!(kind = std::any::type_name::<K>(), error = %e, "{}", t!("discovery watcher failed, backing off", "发现 watcher 出错，将退避重试"))
             }
         }
     }
@@ -114,7 +115,13 @@ async fn publish_loop(
         pods.wait_until_ready()
     );
     if a.is_err() || b.is_err() || c.is_err() {
-        warn!("发现 reflector 在首次同步前退出");
+        warn!(
+            "{}",
+            t!(
+                "discovery reflector exited before its first sync",
+                "发现 reflector 在首次同步前退出"
+            )
+        );
         return;
     }
     // 等 KEDA 的首次检测出结果再发布：否则刚启动时空闲缩到 0 的服务会先被当成"没人管"。
@@ -150,7 +157,11 @@ async fn publish_loop(
             }
         });
         if changed {
-            debug!(services = snapshot.len(), "发布新的发现快照");
+            debug!(
+                services = snapshot.len(),
+                "{}",
+                t!("publishing a new discovery snapshot", "发布新的发现快照")
+            );
         }
         if tx.is_closed() {
             return;

@@ -4,6 +4,7 @@
 //! 响应处理：202 成功；403/406 丢弃该批并记 error；413 对半拆分重发；
 //! 网络错误和 5xx 保留在缓冲里下轮再发。
 
+use crate::{t, tf};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,7 +175,10 @@ impl BetterStackMetrics {
                     first_err.get_or_insert_with(|| {
                         sink_err(
                             Some(status),
-                            format!("批次被服务端拒绝（{status}），已丢弃"),
+                            tf!(
+                                "batch rejected by the server ({status}), dropped",
+                                "批次被服务端拒绝（{status}），已丢弃"
+                            ),
                         )
                     });
                 }
@@ -197,7 +201,8 @@ impl BetterStackMetrics {
             tracing::warn!(
                 dropped_total = total,
                 dropped_now = total - prev,
-                "指标样本被丢弃"
+                "{}",
+                t!("metric samples dropped", "指标样本被丢弃")
             );
         }
         match first_err {
@@ -233,7 +238,11 @@ impl BetterStackMetrics {
                 tracing::warn!(
                     samples = chunk.len(),
                     reason = msg,
-                    "指标推送失败，保留样本待下轮重发"
+                    "{}",
+                    t!(
+                        "metrics push failed, keeping samples for the next round",
+                        "指标推送失败，保留样本待下轮重发"
+                    )
                 );
                 return ChunkOutcome::Retain(chunk, sink_err(None, msg.to_owned()));
             }
@@ -267,7 +276,11 @@ impl BetterStackMetrics {
                 tracing::error!(
                     status,
                     samples = chunk.len(),
-                    "指标批次被拒绝，已丢弃（配置或格式问题，重试无意义）"
+                    "{}",
+                    t!(
+                        "metrics batch rejected and dropped (config or format problem, retrying will not help)",
+                        "指标批次被拒绝，已丢弃（配置或格式问题，重试无意义）"
+                    )
                 );
                 self.add_dropped(chunk.len());
                 ChunkOutcome::Discarded(status)
@@ -276,9 +289,19 @@ impl BetterStackMetrics {
                 tracing::warn!(
                     status = s,
                     samples = chunk.len(),
-                    "指标推送失败，保留样本待下轮重发"
+                    "{}",
+                    t!(
+                        "metrics push failed, keeping samples for the next round",
+                        "指标推送失败，保留样本待下轮重发"
+                    )
                 );
-                ChunkOutcome::Retain(chunk, sink_err(Some(s), format!("服务端返回状态码 {s}")))
+                ChunkOutcome::Retain(
+                    chunk,
+                    sink_err(
+                        Some(s),
+                        tf!("server returned status {s}", "服务端返回状态码 {s}"),
+                    ),
+                )
             }
         }
     }
@@ -293,7 +316,13 @@ impl Sink for BetterStackMetrics {
     async fn push_samples(&self, samples: &[Sample]) -> Result<(), SinkError> {
         if self.endpoint().is_none() {
             if !self.disabled_logged.swap(true, Ordering::Relaxed) {
-                tracing::info!("心跳文件没有 metrics 段，指标 sink 未启用");
+                tracing::info!(
+                    "{}",
+                    t!(
+                        "no metrics section in the heartbeats file, metrics sink disabled",
+                        "心跳文件没有 metrics 段，指标 sink 未启用"
+                    )
+                );
             }
             return Ok(());
         }

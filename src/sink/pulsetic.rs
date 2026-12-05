@@ -2,6 +2,7 @@
 //!
 //! Up -> `GET <url>`；Down / Unknown -> 不发请求，靠心跳超时触发告警（decisions Q1）。
 
+use crate::t;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ impl Sink for PulseticHeartbeat {
                 .map(|s| s.expose().to_owned())
         };
         let Some(url) = url else {
-            tracing::warn!(service = %target.service, sink = "pulsetic", "心跳文件中没有该 service 的 URL，跳过");
+            tracing::warn!(service = %target.service, sink = "pulsetic", "{}", t!("no URL for this service in the heartbeats file, skipping", "心跳文件中没有该 service 的 URL，跳过"));
             return Ok(());
         };
         send_with_retry(
