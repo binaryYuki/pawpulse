@@ -11,6 +11,7 @@ import type {
   SetScaledToZeroBody,
   UpgradeInfo,
 } from './types';
+import { t } from '../i18n';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -49,14 +50,14 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   try {
     res = await fetch(path, { method, headers, body, credentials: 'same-origin', cache: 'no-store' });
   } catch {
-    throw new ApiError(0, '无法连接到 PawPulse 服务，请检查网络或服务是否在运行');
+    throw new ApiError(0, t('Cannot reach the PawPulse service. Check your network and that the service is running.', '无法连接到 PawPulse 服务，请检查网络或服务是否在运行'));
   }
   if (res.status === 401 && !opts.skip401) {
     onUnauthorized();
-    throw new ApiError(401, '登录已失效，请重新登录');
+    throw new ApiError(401, t('Your session has expired. Please sign in again.', '登录已失效，请重新登录'));
   }
   if (!res.ok) {
-    let msg = `请求失败（HTTP ${res.status}）`;
+    let msg = t(`Request failed (HTTP ${res.status})`, `请求失败（HTTP ${res.status}）`);
     try {
       const data = (await res.json()) as { error?: unknown };
       if (typeof data.error === 'string' && data.error) msg = data.error;

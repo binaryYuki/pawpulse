@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { LogUnit } from '../api/types';
+import { t } from '../i18n';
 
 const MAX_LINES = 2000;
 const POLL_MS = 2000;
@@ -52,7 +53,7 @@ export function LogViewer({ unit }: { unit: LogUnit }) {
         }
       } catch (e) {
         if (cancelled) return;
-        setError(e instanceof Error ? e.message : '读取日志失败');
+        setError(e instanceof Error ? e.message : t('Failed to read logs', '读取日志失败'));
       } finally {
         inflight = false;
         schedule();
@@ -99,12 +100,12 @@ export function LogViewer({ unit }: { unit: LogUnit }) {
       <div className="logview-bar small">
         <span className={`conn ${error ? 'conn-retry' : loaded ? 'conn-live' : 'conn-connecting'}`}>
           <span aria-hidden="true">{error ? '!' : loaded ? '●' : '…'}</span>
-          {error ? '读取失败，2 秒后重试' : loaded ? '每 2 秒刷新' : '加载中…'}
+          {error ? t('Read failed, retrying in 2s', '读取失败，2 秒后重试') : loaded ? t('Refreshes every 2s', '每 2 秒刷新') : t('Loading…', '加载中…')}
         </span>
-        <span className="muted">{lines.length} 行（最多保留 {MAX_LINES}）</span>
+        <span className="muted">{t(`${lines.length} lines (last ${MAX_LINES} kept)`, `${lines.length} 行（最多保留 ${MAX_LINES}）`)}</span>
         {!stick && (
           <button type="button" className="btn btn-sm" onClick={jumpBottom}>
-            已暂停自动滚动 · 回到底部
+            {t('Auto-scroll paused · Jump to bottom', '已暂停自动滚动 · 回到底部')}
           </button>
         )}
       </div>
@@ -114,8 +115,8 @@ export function LogViewer({ unit }: { unit: LogUnit }) {
           {error}
         </div>
       )}
-      <div ref={boxRef} className="logbox mono" onScroll={onScroll} role="log" aria-label={`${unit} 日志`} tabIndex={0}>
-        {lines.length === 0 && <div className="log-empty">{loaded ? '暂无日志' : '等待日志…'}</div>}
+      <div ref={boxRef} className="logbox mono" onScroll={onScroll} role="log" aria-label={t(`${unit} logs`, `${unit} 日志`)} tabIndex={0}>
+        {lines.length === 0 && <div className="log-empty">{loaded ? t('No logs yet', '暂无日志') : t('Waiting for logs…', '等待日志…')}</div>}
         {lines.map((l, i) => (
           <div key={i} className={`log-line ${levelClass(l)}`}>{l}</div>
         ))}

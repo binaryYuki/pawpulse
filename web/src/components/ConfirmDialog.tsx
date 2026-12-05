@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { t } from '../i18n';
 
 interface Props {
   open: boolean;
@@ -25,9 +26,9 @@ export function ConfirmDialog({ open, title, danger, confirmText, busy, onConfir
       <h2 id="dlg-title">{title}</h2>
       <div className="dialog-body">{children}</div>
       <div className="dialog-actions">
-        <button type="button" className="btn" onClick={onCancel} autoFocus>取消</button>
+        <button type="button" className="btn" onClick={onCancel} autoFocus>{t('Cancel', '取消')}</button>
         <button type="button" className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy}>
-          {busy ? '处理中…' : confirmText}
+          {busy ? t('Working…', '处理中…') : confirmText}
         </button>
       </div>
     </dialog>
