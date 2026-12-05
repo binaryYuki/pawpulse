@@ -7,6 +7,7 @@ use pawpulse::cli::discover::DiscoverArgs;
 use pawpulse::cli::home::{self, Action};
 use pawpulse::cli::service::{self, ServiceArgs};
 use pawpulse::cli::style;
+use pawpulse::cli::target::TargetArgs;
 use pawpulse::cli::tunnel::TunnelArgs;
 use pawpulse::host;
 use pawpulse::panel::PanelArgs;
@@ -39,10 +40,14 @@ enum Command {
     Run(RunArgs),
     /// 体检：校验 targets、心跳文件和集群连通性
     Check(CheckArgs),
+    /// 查看、调整已纳管服务的设置：list / set（例如缩到 0 时上报正常还是异常）
+    Target(TargetArgs),
     /// 管理 systemd 守护进程：install / uninstall / start / stop / restart / status / logs
     Service(ServiceArgs),
     /// 用 Cloudflare Tunnel 把 Web 管理面板放到公网：向导、on / off / status / token / logs
     Tunnel(TunnelArgs),
+    /// 升级到最新发布的版本并重启在跑的服务；--check 只检查
+    Upgrade(pawpulse::cli::upgrade::UpgradeArgs),
     /// 运行 Web 管理面板（只监听本机；通常由 `pawpulse tunnel` 配好的 systemd 单元启动）
     Panel(PanelArgs),
 }
@@ -62,8 +67,10 @@ async fn dispatch(command: Option<Command>) -> anyhow::Result<()> {
         Some(Command::Discover(args)) => pawpulse::cli::discover::run(args).await,
         Some(Command::Run(args)) => pawpulse::runtime::run(args).await,
         Some(Command::Check(args)) => pawpulse::cli::check::run(args).await,
+        Some(Command::Target(args)) => pawpulse::cli::target::run(args),
         Some(Command::Service(args)) => service::run(args),
         Some(Command::Tunnel(args)) => pawpulse::cli::tunnel::run(args).await,
+        Some(Command::Upgrade(args)) => pawpulse::cli::upgrade::run(args).await,
         Some(Command::Panel(args)) => pawpulse::panel::run(args).await,
         None => home_screen().await,
     }

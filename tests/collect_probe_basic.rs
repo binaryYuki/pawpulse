@@ -21,6 +21,7 @@ fn target(probe: ProbeKind, timeout: Duration) -> Target {
             ..ProbeSpec::new(probe)
         }),
         down_after: Duration::from_secs(90),
+        scaled_to_zero: Default::default(),
         sinks: vec![SinkKind::Betterstack],
     }
 }

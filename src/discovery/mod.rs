@@ -1,6 +1,8 @@
 //! 集群发现：watch Service / EndpointSlice / Pod，发布 `Snapshot`。
+//! 检测到 KEDA HTTP Add-on 时另外 watch 它的对象（见 [`keda`]）。
 
 pub mod index;
+pub mod keda;
 pub mod prune;
 
 use std::fmt::Debug;
@@ -23,6 +25,8 @@ use crate::model::Snapshot;
 
 /// store 变化后的去抖时间。
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
+/// 首份快照最多为 KEDA 的首次检测等多久。
+const KEDA_DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `node_name` 为 `Some` 时 `local_pods` 只含该节点的 Pod；`None` 不过滤（discover 用）。
 ///
@@ -51,6 +55,7 @@ pub fn spawn_discovery(
         prune::prune_endpoint_slice,
         notify.clone(),
     ));
+    let keda = keda::spawn(client.clone(), notify.clone());
     tokio::spawn(drive(
         Api::<Pod>::all(client),
         pod_writer,
@@ -62,6 +67,7 @@ pub fn spawn_discovery(
         svc_store,
         slice_store,
         pod_store,
+        keda,
         node_name,
         notify,
         tx,
@@ -70,7 +76,7 @@ pub fn spawn_discovery(
 }
 
 /// 驱动一个 reflector：watch → 裁剪 → 写入 store，每个成功事件通知发布循环。
-async fn drive<K>(
+pub(crate) async fn drive<K>(
     api: Api<K>,
     writer: reflector::store::Writer<K>,
     prune: fn(&mut K),
@@ -97,6 +103,7 @@ async fn publish_loop(
     svc: Store<Service>,
     slices: Store<EndpointSlice>,
     pods: Store<Pod>,
+    mut keda: watch::Receiver<keda::Keda>,
     node_name: Option<String>,
     notify: Arc<Notify>,
     tx: watch::Sender<Option<Snapshot>>,
@@ -110,14 +117,30 @@ async fn publish_loop(
         warn!("发现 reflector 在首次同步前退出");
         return;
     }
+    // 等 KEDA 的首次检测出结果再发布：否则刚启动时空闲缩到 0 的服务会先被当成"没人管"。
+    // 检测只是两次 list，有上限地等；超时就先按没有 KEDA 发布，检测完成后会重建快照。
+    let _ = tokio::time::timeout(
+        KEDA_DETECT_TIMEOUT,
+        keda.wait_for(|k| !matches!(k, keda::Keda::Detecting)),
+    )
+    .await;
 
     loop {
-        let snapshot: Snapshot = Arc::new(index::build_snapshot(
+        let pod_list = pods.state();
+        let mut services = index::build_snapshot(
             &svc.state(),
             &slices.state(),
-            &pods.state(),
+            &pod_list,
             node_name.as_deref(),
-        ));
+        );
+        let stores = match &*keda.borrow() {
+            keda::Keda::Watching(stores) => Some(stores.clone()),
+            _ => None,
+        };
+        if let Some(stores) = stores {
+            stores.annotate(&mut services, &pod_list);
+        }
+        let snapshot: Snapshot = Arc::new(services);
         let changed = tx.send_if_modified(|cur| {
             if cur.as_ref() == Some(&snapshot) {
                 false

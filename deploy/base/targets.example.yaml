@@ -16,6 +16,9 @@ data:
     #   mode: always            每个 interval 都运行并参与判定，同时产出延迟指标。
     #                           用于 readinessProbe 写得太浅、想额外验证业务接口的服务。
     # 后端 Pod 必须配 readinessProbe：没配的 Service，discover 拒绝生成，运行时报 Down。
+    # scaled_to_zero 可选：Service 被 KEDA（HTTP Add-on）空闲缩到 0 时上报什么。
+    #   up（默认）正常；down 异常，持续 down_after 后报 Down。
+    #   只对由 KEDA 伸缩的 Service 起作用：其它 Service 没有后端 Pod 一律报 Down。
     targets:
       # 配了 readinessProbe 的服务：出事时用 probe 说明原因
       - service: example-ns/example-web

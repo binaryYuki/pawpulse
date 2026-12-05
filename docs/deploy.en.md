@@ -30,7 +30,7 @@ cargo build --release
 In the prompt, press space to tick a Service and enter to confirm. The resulting `targets.yaml` is a complete ConfigMap manifest (`pawpulse-targets`). The prompt text is currently in Chinese.
 
 - Selecting a Service marked `✗ 未配 readinessProbe，不能纳管` ("no readinessProbe, cannot be monitored") fails. Add a readinessProbe to its workload first, then run `discover` again.
-- You can edit the output by hand (`probe`, `down_after`, `sinks`); see the [README](../README.en.md#configuration) for the fields. Existing entries are kept as they are when you run `discover` again.
+- You can edit the output by hand (`probe`, `down_after`, `scaled_to_zero`, `sinks`); see the [README](../README.en.md#configuration) for the fields. Existing entries are kept as they are when you run `discover` again.
 - With several clusters, run it once per cluster and keep one file each.
 
 ## 2. Create the heartbeats
@@ -175,7 +175,7 @@ kubectl auth can-i --as=system:serviceaccount:pawpulse:pawpulse get secrets -A  
 Then confirm:
 
 1. The heartbeats in Better Stack / Pulsetic change from Pending to Up within a minute or two.
-2. **Run a failure drill**: pick an unimportant target and scale it to 0 replicas or make its readinessProbe fail. After about 90 seconds you should get an alert whose reason includes `ready 0/N`. After you restore it, the heartbeat should return to Up.
+2. **Run a failure drill**: pick an unimportant target and make its readinessProbe fail (for example by stopping something it depends on). After about 90 seconds you should get an alert whose reason includes `ready 0/N`. After you restore it, the heartbeat should return to Up. Scaling it to 0 replicas by hand alerts as well, with a reason starting `no backend pods:`; only a Service that KEDA scaled to zero while idle counts as healthy by default (see the [README](../README.en.md#keda-scale-to-zero)).
 3. If metrics are configured, `pawpulse_target_health` is queryable in Better Stack.
 
 ## 9. Enforce readinessProbes (optional)

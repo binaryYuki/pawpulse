@@ -30,7 +30,8 @@ pawpulse discover                        pawpulse run (one per node)
 - **Tolerance is a duration, not a count.** The ready count must stay at zero for `down_after` (90 seconds by default) before the target goes Down. Recovery is immediate.
 - **Probing is optional and by default runs only when something is wrong.** When the ready count is zero, PawPulse sends an HTTP or TCP probe to the Pods and puts the result into the failure reason (for example `connection refused in 0.01s; ready 0/2; restarts 7; oom_killed`).
 - **Backends must have a readinessProbe.** For a Service without one, `discover` refuses to add it and the running agent reports it Down. Without a readinessProbe, `Ready` only means the container started.
-- **Nothing is reported before the first sync**, nor for a Service with no Pods on this node.
+- **No backend Pods is a failure by default, except KEDA idle scale-down.** When a Service has no backend Pods anywhere in the cluster, PawPulse reports Down after `down_after`. If the cluster runs KEDA with the HTTP Add-on, PawPulse recognises the Services it scales: one that is idle and scaled to zero keeps reporting Up (you can change that per Service), but it is still reported Down when KEDA wants Pods and none exist, or when the scaling objects themselves are unhealthy. See [KEDA scale to zero](#keda-scale-to-zero).
+- **Nothing is reported before the first sync**, nor by a node when all of the Service's Pods run on other nodes.
 
 ## Install
 
@@ -78,7 +79,9 @@ You build and push the image yourself; manifests are in `deploy/`. See the **[Da
 | `pawpulse` | With no subcommand: opens the home screen showing the daemon's state, whether the config is complete, and how ready each Service is |
 | `pawpulse discover` | Lists the cluster's Services and writes a targets file from the ones you tick |
 | `pawpulse check` | Preflight: targets and heartbeats files agree, the node name matches the cluster, the cluster is reachable. Exits non-zero on any failure |
+| `pawpulse target list` / `set` | Show or change the settings of a monitored Service, for example `pawpulse target set <ns/name> --scaled-to-zero down` |
 | `pawpulse service install` | Installs and starts the systemd service (safe to rerun, which is how you upgrade; existing config is kept) |
+| `pawpulse upgrade` | Upgrades to the latest release: downloads the package for this platform, verifies its SHA-256, replaces the binary, and restarts the daemon and the panel if they are running. `--check` only checks; `--version v0.3.1` installs a specific version (downgrades allowed); `--no-restart` skips the restart. The "升级版本" button on the panel's daemon page does the same thing |
 | `pawpulse service status` / `logs` / `start` / `stop` / `restart` / `uninstall` | Day-to-day management of the daemon |
 | `pawpulse run` | Runs the agent in the foreground; this is what the daemon and the DaemonSet execute |
 | `pawpulse tunnel` | Put the web panel on the internet through a Cloudflare Tunnel (wizard); manage it with `on` / `off` / `status` / `token` / `logs` |
@@ -116,6 +119,11 @@ targets:
   # Ready-backend count only
   - service: example/worker
     sinks: [betterstack]
+
+  # A Service scaled by KEDA where you still want an alert when it is idle and scaled to zero
+  - service: example/gateway
+    scaled_to_zero: down
+    sinks: [betterstack]
 ```
 
 | Field | Default | Meaning |
@@ -123,6 +131,7 @@ targets:
 | `service` | required | `namespace/name` |
 | `sinks` | required | `betterstack`, `pulsetic`; at least one |
 | `down_after` | `90s` | How long the target must stay unhealthy before it goes Down. `0s` is allowed |
+| `scaled_to_zero` | `up` | What to report when KEDA has scaled the idle Service to zero. `up`: healthy. `down`: unhealthy, reported Down after `down_after`. Only applies to Services scaled by KEDA; see [KEDA scale to zero](#keda-scale-to-zero) |
 | `probe` | none | Optional. Without it, only the ready-backend count is used |
 | `probe.type` | required | `http` or `tcp` |
 | `probe.port` | required | The **Pod port** (targetPort), not the Service port |
@@ -133,6 +142,16 @@ targets:
 | `probe.timeout` | `5s` | Must be shorter than `interval` |
 
 Unknown fields are rejected. Changes to the ConfigMap are picked up automatically; if the new content is invalid, the previous configuration stays in effect and an error is logged.
+
+You don't have to edit the file to change `scaled_to_zero`; the command line and the panel can both set it:
+
+```sh
+pawpulse target list                                             # current settings of every Service
+sudo pawpulse target set example/gateway --scaled-to-zero down   # report Down when KEDA scales it to zero
+sudo pawpulse target set example/gateway --scaled-to-zero up     # back to the default: report Up
+```
+
+By default this edits the file the daemon reads, and takes effect within 10 seconds. Use `-f` to edit another file (for example a ConfigMap manifest, which you then `kubectl apply` yourself). The panel has the same switch in the Services table on the Overview page.
 
 ### Heartbeat URLs (`/etc/pawpulse/heartbeats.yaml`, or Secret `pawpulse-heartbeats`, key `heartbeats.yaml`)
 
@@ -171,7 +190,34 @@ Under systemd these live in `/etc/pawpulse/pawpulse.env`; run `sudo pawpulse ser
 |---|---|---|
 | Up | `GET <heartbeat URL>` | `GET <heartbeat URL>` |
 | Down | `<heartbeat URL>/fail` with the failure reason | Heartbeats stop; Pulsetic alerts on the missed heartbeat |
-| Unknown / no Pods on this node | nothing | nothing |
+| No backend Pods, not scaled by KEDA (or KEDA not detected) | same as Down after `down_after`, with the reason `no backend pods: service is not scaled to zero by KEDA` | same as Down |
+| Scaled to zero by KEDA while idle, `scaled_to_zero: up` (default) | same as Up | same as Up |
+| Scaled to zero by KEDA while idle, `scaled_to_zero: down` | same as Down after `down_after`, with the reason `scaled to zero: service has no backend pods` | same as Down |
+| No backend Pods, and KEDA's status says there should be some | same as Down after `down_after`, with the reason `no backend pods: <KEDA's explanation>` | same as Down |
+| Unknown / all Pods are on other nodes | nothing | nothing |
+
+No node "owns" a Service that has no Pods, so in that case the agent on every node reports.
+
+### KEDA scale to zero
+
+KEDA support is a built-in optional module that needs no configuration. At startup, and every minute after that, the agent checks whether the cluster has the KEDA and HTTP Add-on CRDs; the module turns on only when they exist and the agent may read them. Otherwise it stays out of the way and a Service with no backend Pods is always treated as a failure. `pawpulse check` tells you whether it is on.
+
+A Service counts as scaled by KEDA when both are true: an `InterceptorRoute` (`http.keda.sh/v1beta1`) names it in `spec.target.service`, and a `ScaledObject` in the same namespace has a trigger whose `metadata.interceptorRoute` names that route.
+
+When such a Service has no backend Pods:
+
+| KEDA status | Verdict |
+|---|---|
+| Idle or cooling down (`Active=False`), or paused by a person (`Paused=True`) | Idle scale-down; reported according to `scaled_to_zero`, healthy by default |
+| `Active=True`: there are requests and KEDA wants Pods, but none exist (Pods blocked by a quota or an admission policy, or the wake-up failed) | Failure |
+| The `ScaledObject` has `Ready=False` (for example its target workload was deleted) | Failure |
+| The `InterceptorRoute` has `Ready=False` | Failure |
+| The HTTP Add-on's interceptor has no ready Pod anywhere in the cluster (requests cannot arrive, the Service will not be woken, and KEDA still shows it as idle) | Failure |
+| The configuration does not allow zero (`minReplicaCount` above 0 without `idleReplicaCount: 0`) | Failure |
+
+A failure still has to last `down_after` before Down is reported, which covers cold starts: as soon as a Pod exists, PawPulse goes back to judging by ready backends.
+
+The only extra access is list and watch on `scaledobjects` in `keda.sh` and `interceptorroutes` in `http.keda.sh`; both RBAC manifests already include it. **After upgrading from an older version, apply the RBAC manifest again.** Without it KEDA support stays off and idle Services scaled to zero are reported Down.
 
 PawPulse does not send `/fail` when it exits: restarting or upgrading the agent should not report your workloads as failing.
 
@@ -190,7 +236,7 @@ Pushed to Better Stack when `metrics.betterstack` is set (this needs a Prometheu
 
 ## Security
 
-- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`; the Role can only read the one ConfigMap `pawpulse-targets`. PawPulse cannot read any Secret through the API (heartbeat URLs arrive as a mounted volume or a local file).
+- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`, plus KEDA's `scaledobjects` and `interceptorroutes` (those two rules do nothing without KEDA); the Role can only read the one ConfigMap `pawpulse-targets`. PawPulse cannot read any Secret through the API, and does not read KEDA's `TriggerAuthentication` (heartbeat URLs arrive as a mounted volume or a local file).
 - DaemonSet: the container runs as non-root (UID 65532) with a read-only root filesystem, all capabilities dropped, no hostNetwork, and no listening port.
 - systemd: runs as root (node kubeconfigs are usually readable by root only) but with every capability dropped, a read-only filesystem, and no listening port; `systemd-analyze security` rates it 3.5 (OK). Use `deploy/host/rbac.yaml` to give it a read-only kubeconfig instead of the admin one.
 - Heartbeat URLs and tokens never appear in logs.
@@ -239,4 +285,6 @@ scripts/             install script, read-only kubeconfig generator
 - No latency metrics in the default mode: probes normally don't run, so only `mode: always` targets produce `pawpulse_probe_*`.
 - The default mode cannot see "Pod is Ready but the app is broken". If a Service's readinessProbe is too shallow, switch that target to `mode: always` by hand.
 - There is no per-target exemption from the readinessProbe requirement. A Service that truly cannot have one can't be monitored for now.
+- KEDA support recognises only the HTTP Add-on's `InterceptorRoute` (v1beta1). The older `HTTPScaledObject`, and `ScaledObject`s that do not go through the HTTP Add-on (cron, queue and similar triggers scaling to zero), are not recognised; those Services are reported Down when they have no Pods.
+- The interceptor's health is checked automatically, so you do not have to add it as a target, but it only counts while a Service is scaled to zero. It is recognised by the labels the HTTP Add-on chart puts on the interceptor's `ScaledObject`; installs that turn off interceptor autoscaling are not recognised. A broken external scaler is still invisible: requests arrive, KEDA gets no metrics, and the Service keeps being reported healthy. To get a separate alert for the interceptor, add the interceptor Service in the `keda` namespace as a target.
 - Every agent watches Pods across the whole cluster. Memory use on large clusters has not been measured.

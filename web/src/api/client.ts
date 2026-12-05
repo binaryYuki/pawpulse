@@ -8,6 +8,8 @@ import type {
   SaveTargetsBody,
   Services,
   SetHeartbeatBody,
+  SetScaledToZeroBody,
+  UpgradeInfo,
 } from './types';
 
 export class ApiError extends Error {
@@ -77,6 +79,8 @@ export const api = {
   services: () => request<Services>('/api/services'),
   saveTargets: (body: SaveTargetsBody) =>
     request<{ count: number }>('/api/targets', { method: 'PUT', body }),
+  setScaledToZero: (body: SetScaledToZeroBody) =>
+    request<void>('/api/targets/scaled-to-zero', { method: 'PUT', body }),
   heartbeats: () => request<Heartbeats>('/api/heartbeats'),
   setHeartbeat: (body: SetHeartbeatBody) =>
     request<void>('/api/heartbeats', { method: 'PUT', body }),
@@ -90,4 +94,6 @@ export const api = {
         : `/api/logs?unit=${unit}&after=${encodeURIComponent(cursor)}`,
     ),
   tunnelOff: () => request<void>('/api/tunnel/off', { method: 'POST' }),
+  upgradeInfo: () => request<UpgradeInfo>('/api/upgrade'),
+  upgrade: () => request<void>('/api/upgrade', { method: 'POST' }),
 };

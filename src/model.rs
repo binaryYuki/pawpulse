@@ -128,6 +128,38 @@ pub enum ProbeMode {
     Always,
 }
 
+/// Service 被 KEDA 空闲缩到 0 时怎么上报。只对由 KEDA 伸缩的 Service 起作用（见 [`NoPods`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScaledToZero {
+    /// 视为正常：照常上报 Up。
+    #[default]
+    Up,
+    /// 视为异常：持续 `down_after` 后上报 Down。
+    Down,
+}
+
+impl ScaledToZero {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+impl FromStr for ScaledToZero {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            other => Err(format!("未知取值 `{other}`，可选 up（正常）、down（异常）")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeSpec {
     pub kind: ProbeKind,
@@ -157,6 +189,8 @@ pub struct Target {
     pub probe: Option<ProbeSpec>,
     /// 不健康持续多久才判 Down。默认 90s，0 表示立即。
     pub down_after: Duration,
+    /// 被 KEDA 空闲缩到 0 时上报正常还是异常。默认正常。
+    pub scaled_to_zero: ScaledToZero,
     /// 至少 1 个。
     pub sinks: Vec<SinkKind>,
 }
@@ -253,6 +287,21 @@ pub struct TargetState {
 }
 
 impl ServiceView {
+    /// 全集群没有任何后端 Pod 时返回原因分类，否则 `None`。
+    pub fn no_pods(&self) -> Option<NoPods<'_>> {
+        if self.total_pods > 0 {
+            return None;
+        }
+        Some(match &self.keda {
+            None => NoPods::Unmanaged,
+            Some(KedaScale {
+                zero_fault: Some(why),
+                ..
+            }) => NoPods::Fault(why),
+            Some(_) => NoPods::Idle,
+        })
+    }
+
     /// 把 Pod 端口映射回 Service 端口，用于 ClusterIP 探测。找不到映射时返回 `None`。
     pub fn service_port_for(&self, pod_port: u16) -> Option<u16> {
         self.ports
@@ -337,11 +386,36 @@ pub struct ServiceView {
     pub ports: Vec<ServicePort>,
     /// 传入 node_name 时仅含该节点上的 Pod。
     pub local_pods: Vec<PodView>,
+    /// 全集群的后端 Pod 数（不按节点过滤）。为零时的含义见 [`ServiceView::no_pods`]。
+    pub total_pods: usize,
     pub workload: Option<Workload>,
     pub suggested_http: Option<SuggestedHttp>,
     /// 是否**每个**后端 Pod 都至少有一个容器配了 readinessProbe（没有后端 Pod 时为 false）。
     /// 没配时 Pod 的 Ready 只代表容器在跑，PawPulse 把它当作违规（decisions.md D9）。
     pub has_readiness_probe: bool,
+    /// 由 KEDA 伸缩时为 `Some`。没检测到 KEDA、或这个 Service 不归它管时为 `None`。
+    pub keda: Option<KedaScale>,
+}
+
+/// KEDA 对一个 Service 的看法（`discovery::keda` 填写，decisions.md D13）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KedaScale {
+    /// 负责伸缩它的 `ScaledObject` 名（与 Service 同 namespace）。
+    pub scaled_object: String,
+    /// 假如此刻没有后端 Pod，这是否有问题：`None` 是空闲缩容；`Some(原因)` 是 KEDA 的状态
+    /// 说明不该为零（伸缩对象不正常、不允许缩到 0、或有流量却没有 Pod）。
+    pub zero_fault: Option<String>,
+}
+
+/// Service 在全集群没有后端 Pod 的三种情况。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoPods<'a> {
+    /// 不由 KEDA 伸缩（或没检测到 KEDA）：没有 Pod 就是故障。
+    Unmanaged,
+    /// KEDA 空闲缩容：健康与否由 target 的 `scaled_to_zero` 策略决定。
+    Idle,
+    /// 由 KEDA 伸缩，但它的状态说明不该为零。
+    Fault(&'a str),
 }
 
 pub type Snapshot = Arc<HashMap<ServiceRef, ServiceView>>;

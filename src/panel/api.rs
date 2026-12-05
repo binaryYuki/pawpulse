@@ -18,13 +18,17 @@ use crate::cli::check::{self, Emit, Level};
 use crate::cli::discover::{build_targets, render_targets, rows};
 use crate::cli::home::{probe_spec_text, probe_text};
 use crate::cli::service::{self, DaemonStatus};
+use crate::cli::target::plan_scaled_to_zero;
 use crate::cli::tunnel;
+use crate::cli::upgrade;
 use crate::config::{
     extract_targets_yaml, load_heartbeats, load_targets_file, parse_heartbeats, parse_targets,
     render_heartbeats,
 };
 use crate::host::{PANEL_UNIT, Settings, TUNNEL_UNIT, UNIT_NAME};
-use crate::model::{ConfigError, Heartbeats, SecretString, ServiceRef, SinkKind, Snapshot, Target};
+use crate::model::{
+    ConfigError, Heartbeats, ScaledToZero, SecretString, ServiceRef, SinkKind, Snapshot, Target,
+};
 use crate::state::availability_from;
 
 const ALL_SINKS: [SinkKind; 2] = [SinkKind::Betterstack, SinkKind::Pulsetic];
@@ -240,10 +244,18 @@ pub struct TargetView {
     service: String,
     probe: Option<String>,
     down_after_secs: u64,
+    /// 缩到 0 时上报正常（up）还是异常（down）。
+    scaled_to_zero: ScaledToZero,
     sinks: Vec<SinkStatus>,
     found: Option<bool>,
     ready: Option<u32>,
     pods: Option<u32>,
+    /// 全集群的后端 Pod 数；0 即已缩到 0。未同步或 Service 不存在时为 null。
+    cluster_pods: Option<u32>,
+    /// 负责伸缩它的 KEDA `ScaledObject` 名；不由 KEDA 伸缩（或没检测到 KEDA）时为 null。
+    keda: Option<String>,
+    /// 由 KEDA 伸缩、但按 KEDA 的状态此刻不该没有 Pod 时的原因。
+    zero_fault: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -287,10 +299,21 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> ApiResult<Json<Over
             let availability = local
                 .as_ref()
                 .map(|s| s.get(&t.service).map(availability_from).unwrap_or_default());
+            let keda = all
+                .as_ref()
+                .and_then(|s| s.get(&t.service))
+                .and_then(|v| v.keda.clone());
             TargetView {
+                keda: keda.as_ref().map(|k| k.scaled_object.clone()),
+                zero_fault: keda.and_then(|k| k.zero_fault),
                 service: t.service.to_string(),
                 probe: t.probe.as_ref().map(|_| probe_text(t)),
                 down_after_secs: t.down_after.as_secs(),
+                scaled_to_zero: t.scaled_to_zero,
+                cluster_pods: all
+                    .as_ref()
+                    .and_then(|s| s.get(&t.service))
+                    .map(|v| u32::try_from(v.total_pods).unwrap_or(u32::MAX)),
                 sinks: t
                     .sinks
                     .iter()
@@ -450,6 +473,43 @@ pub async fn put_targets(
         .map_err(|e| ApiError::internal(e.to_string()))?;
     tracing::info!(count, "面板更新了 targets");
     Ok(Json(serde_json::json!({ "count": count })))
+}
+
+#[derive(Deserialize)]
+pub struct ScaledToZeroBody {
+    service: String,
+    scaled_to_zero: ScaledToZero,
+}
+
+/// 设置一个已纳管服务缩到 0 时上报正常还是异常。
+pub async fn put_scaled_to_zero(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ScaledToZeroBody>,
+) -> ApiResult<StatusCode> {
+    let Some(path) = state.settings().targets_file else {
+        return Err(ApiError::bad_request(CONFIGMAP_MODE));
+    };
+    let service: ServiceRef = body
+        .service
+        .parse()
+        .map_err(|e: crate::model::ServiceRefParseError| ApiError::bad_request(e.to_string()))?;
+    let policy = body.scaled_to_zero;
+    let target = service.clone();
+    let changed = blocking(move || -> Result<bool, ApiError> {
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| ApiError::bad_request(format!("读取 {} 失败：{e}", path.display())))?;
+        match plan_scaled_to_zero(&text, &target, policy).map_err(ApiError::bad_request)? {
+            None => Ok(false),
+            Some(new) => service::write_file(&path, &new, 0o644)
+                .map(|()| true)
+                .map_err(|e| ApiError::internal(e.to_string())),
+        }
+    })
+    .await??;
+    if changed {
+        tracing::info!(%service, scaled_to_zero = policy.as_str(), "面板修改了缩到 0 时的上报策略");
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -744,7 +804,12 @@ pub async fn logs(Query(query): Query<LogsQuery>) -> ApiResult<Json<LogsPage>> {
         "daemon" => UNIT_NAME,
         "tunnel" => TUNNEL_UNIT,
         "panel" => PANEL_UNIT,
-        _ => return Err(ApiError::bad_request("unit 只能是 daemon、tunnel 或 panel")),
+        "upgrade" => upgrade::UPGRADE_UNIT,
+        _ => {
+            return Err(ApiError::bad_request(
+                "unit 只能是 daemon、tunnel、panel 或 upgrade",
+            ));
+        }
     };
     let after = query.after.filter(|c| !c.is_empty());
     if after
@@ -806,4 +871,101 @@ pub async fn tunnel_off(State(state): State<Arc<AppState>>) -> StatusCode {
         .await;
     });
     StatusCode::NO_CONTENT
+}
+
+// ---------------------------------------------------------------------------
+// 升级
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct UpgradeView {
+    /// 面板进程自己的版本（不带 v）。
+    current: &'static str,
+    /// 最新发布的 tag。查询失败，或用了镜像地址（事先不知道版本）时为 null。
+    latest: Option<String>,
+    /// 现在点"升级版本"有没有意义。
+    available: bool,
+    /// idle / running / failed：上一次从面板发起的升级的状态。
+    state: &'static str,
+    /// 查不到最新版本的原因。
+    error: Option<String>,
+}
+
+/// 最新版本的查询结果缓存：页面每次打开都会问，不必每次都去 GitHub。
+static LATEST: std::sync::Mutex<Option<(Instant, Result<String, String>)>> =
+    std::sync::Mutex::new(None);
+const LATEST_TTL: Duration = Duration::from_secs(600);
+const LATEST_ERROR_TTL: Duration = Duration::from_secs(60);
+
+async fn latest_cached(fresh: bool) -> Result<String, String> {
+    let cached = LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((at, result)) = cached {
+        let ttl = if result.is_ok() {
+            LATEST_TTL
+        } else {
+            LATEST_ERROR_TTL
+        };
+        if !fresh && at.elapsed() < ttl {
+            return result;
+        }
+    }
+    let result = upgrade::latest_tag().await.map_err(|e| format!("{e:#}"));
+    *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), result.clone()));
+    result
+}
+
+fn upgrade_state(status: &DaemonStatus) -> &'static str {
+    match status {
+        DaemonStatus::Active { .. } => "running",
+        DaemonStatus::Inactive(s) if s == "activating" || s == "deactivating" => "running",
+        DaemonStatus::Failed => "failed",
+        _ => "idle",
+    }
+}
+
+async fn upgrade_view(fresh: bool) -> ApiResult<UpgradeView> {
+    let status = blocking(|| service::unit_status(upgrade::UPGRADE_UNIT)).await?;
+    let state = upgrade_state(&status);
+    // 镜像地址下事先不知道版本：允许直接升级，由命令自己比较。
+    let (latest, available, error) = if upgrade::mirror().is_some() {
+        (None, true, None)
+    } else {
+        match latest_cached(fresh).await {
+            Ok(tag) => {
+                let newer = upgrade::is_newer(upgrade::CURRENT, &tag) == Some(true);
+                (Some(tag), newer, None)
+            }
+            Err(e) => (None, false, Some(e)),
+        }
+    };
+    Ok(UpgradeView {
+        current: upgrade::CURRENT,
+        latest,
+        available: available && state != "running" && service::has_systemd(),
+        state,
+        error,
+    })
+}
+
+pub async fn upgrade_status() -> ApiResult<Json<UpgradeView>> {
+    Ok(Json(upgrade_view(false).await?))
+}
+
+/// 升级到最新发布的版本。不接受版本号或地址：面板被人拿到也只能装官方最新版。
+pub async fn upgrade_start() -> ApiResult<StatusCode> {
+    let view = upgrade_view(true).await?;
+    if view.state == "running" {
+        return Err(ApiError::new(StatusCode::CONFLICT, "升级正在进行"));
+    }
+    if !view.available {
+        return Err(ApiError::bad_request(match view.error {
+            Some(e) => format!("无法确认最新版本：{e}"),
+            None => "已经是最新版本".to_owned(),
+        }));
+    }
+    blocking(upgrade::start_detached)
+        .await?
+        .map_err(ApiError::internal)?;
+    tracing::info!(from = upgrade::CURRENT, to = ?view.latest, "面板发起了版本升级");
+    Ok(StatusCode::ACCEPTED)
 }

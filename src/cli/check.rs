@@ -15,6 +15,7 @@ use kube::api::ListParams;
 
 use crate::cli::style;
 use crate::config::{load_heartbeats, load_targets_file, parse_targets};
+use crate::discovery::keda;
 use crate::host::{self, HostEnv, Settings};
 use crate::model::{Heartbeats, ServiceRef, Target};
 
@@ -191,6 +192,25 @@ pub async fn check_cluster(
         }
         Err(e) => items.push(Item::new(Level::Fail, format!("无法 list Service：{e}"))),
     }
+
+    // KEDA 支持是自动启用的：这里说明它现在是开是关，以及关着意味着什么。
+    items.push(match keda::detect(client).await {
+        Ok(()) => Item::new(
+            Level::Ok,
+            "检测到 KEDA HTTP Add-on：由它伸缩的 Service 空闲缩到 0 时按 scaled_to_zero 上报",
+        ),
+        Err(keda::Absent::NotInstalled) => Item::new(
+            Level::Info,
+            "未检测到 KEDA HTTP Add-on：Service 没有后端 Pod 时一律按异常处理",
+        ),
+        Err(keda::Absent::Forbidden) => Item::new(
+            Level::Warn,
+            "无权读取 keda.sh / http.keda.sh 的对象，KEDA 支持未启用：Service 没有后端 Pod 时一律按异常处理。             集群装了 KEDA 的话请重新 apply PawPulse 的 RBAC 清单；没装可以忽略",
+        ),
+        Err(keda::Absent::Unreachable) => {
+            Item::new(Level::Warn, "检测 KEDA 时访问 apiserver 出错，未能确认")
+        }
+    });
     items
 }
 

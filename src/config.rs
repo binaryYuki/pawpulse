@@ -15,8 +15,8 @@ use tokio::sync::watch;
 
 use crate::model::{
     ConfigError, DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, Heartbeats, MIN_INTERVAL,
-    MetricsEndpoint, ProbeKind, ProbeMode, ProbeSpec, Scheme, SecretString, ServiceRef, SinkKind,
-    Target,
+    MetricsEndpoint, ProbeKind, ProbeMode, ProbeSpec, ScaledToZero, Scheme, SecretString,
+    ServiceRef, SinkKind, Target,
 };
 
 /// ConfigMap 里存放 targets 的 data key。
@@ -39,6 +39,7 @@ struct RawTarget {
     probe: Option<RawProbe>,
     #[serde(default, with = "humantime_serde")]
     down_after: Option<Duration>,
+    scaled_to_zero: Option<ScaledToZero>,
     #[serde(default)]
     sinks: Vec<SinkKind>,
 }
@@ -83,7 +84,9 @@ pub fn parse_targets(yaml: &str) -> Result<Vec<Target>, ConfigError> {
         if let Some(first) = seen.insert(service.clone(), i) {
             return Err(bad(format!("service 重复，已在 targets[{first}] 出现")));
         }
-        let target = build_target(service.clone(), t.probe, t.down_after, t.sinks).map_err(bad)?;
+        let mut target =
+            build_target(service.clone(), t.probe, t.down_after, t.sinks).map_err(bad)?;
+        target.scaled_to_zero = t.scaled_to_zero.unwrap_or_default();
         out.push(target);
     }
     Ok(out)
@@ -108,6 +111,7 @@ fn build_target(
         service,
         probe,
         down_after: down_after.unwrap_or(DEFAULT_DOWN_AFTER),
+        scaled_to_zero: ScaledToZero::default(),
         sinks,
     })
 }

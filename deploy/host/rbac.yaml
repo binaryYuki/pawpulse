@@ -49,6 +49,14 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["list", "watch"]
+  # KEDA HTTP Add-on 支持（可选）：区分"空闲缩到 0"和"Pod 起不来"。没装 KEDA 时这两条不起作用。
+  # 只读伸缩对象的状态；不含 triggerauthentications，也不含 secrets。
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["http.keda.sh"]
+    resources: ["interceptorroutes"]
+    verbs: ["list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

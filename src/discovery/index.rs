@@ -144,9 +144,11 @@ where
                 cluster_ip,
                 ports,
                 local_pods,
+                total_pods: backend.len(),
                 workload,
                 suggested_http,
                 has_readiness_probe,
+                keda: None,
             },
         );
     }

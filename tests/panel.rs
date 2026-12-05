@@ -10,8 +10,8 @@ use pawpulse::cli::tunnel::{
     Mode, cloudflared_asset, find_quick_url, login_url, normalize_hostname, normalize_token,
     parse_tunnel_config, render_panel_unit, render_tunnel_env, render_tunnel_unit,
 };
-use pawpulse::config::{parse_heartbeats, render_heartbeats};
-use pawpulse::model::SinkKind;
+use pawpulse::config::{parse_heartbeats, parse_targets, render_heartbeats};
+use pawpulse::model::{ServiceRef, SinkKind};
 use pawpulse::panel::api::{build_report, mask_url, parse_journal, plan_heartbeat, plan_targets};
 use pawpulse::panel::auth::{
     LOGIN_TTL, SESSION_TTL, Sessions, Throttle, consume_login_token, issue_login_token,
@@ -330,6 +330,52 @@ fn plan_heartbeat_sets_clears_and_keeps_the_rest() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn plan_scaled_to_zero_changes_one_target_and_keeps_the_file_format() {
+    use pawpulse::cli::target::plan_scaled_to_zero;
+    use pawpulse::model::ScaledToZero;
+
+    let api: ServiceRef = "blog/api".parse().unwrap();
+    let plain = "targets:\n  - service: blog/api\n    down_after: 2m\n    sinks: [betterstack]\n  - service: blog/web\n    sinks: [pulsetic]\n";
+
+    // 本来就是默认值：不需要写文件。
+    assert_eq!(plan_scaled_to_zero(plain, &api, ScaledToZero::Up), Ok(None));
+
+    let down = plan_scaled_to_zero(plain, &api, ScaledToZero::Down)
+        .unwrap()
+        .unwrap();
+    assert!(down.starts_with("targets:"), "纯 targets.yaml 保持纯的");
+    let parsed = parse_targets(&down).unwrap();
+    assert_eq!(parsed[0].scaled_to_zero, ScaledToZero::Down);
+    assert_eq!(parsed[0].down_after.as_secs(), 120, "其它字段保留");
+    assert_eq!(parsed[1].scaled_to_zero, ScaledToZero::Up, "其它条目不动");
+
+    // 改回默认值后字段消失。
+    let up = plan_scaled_to_zero(&down, &api, ScaledToZero::Up)
+        .unwrap()
+        .unwrap();
+    assert!(!up.contains("scaled_to_zero"));
+
+    // ConfigMap 清单保持清单，名字和 namespace 沿用。
+    let manifest = pawpulse::cli::discover::render_configmap(&parsed, "my-targets", "monitoring");
+    let out = plan_scaled_to_zero(&manifest, &"blog/web".parse().unwrap(), ScaledToZero::Down)
+        .unwrap()
+        .unwrap();
+    assert!(out.contains("kind: ConfigMap"));
+    assert!(out.contains("name: my-targets") && out.contains("namespace: monitoring"));
+    let inner = pawpulse::config::extract_targets_yaml(&out).unwrap();
+    assert!(
+        parse_targets(&inner)
+            .unwrap()
+            .iter()
+            .all(|t| t.scaled_to_zero == ScaledToZero::Down)
+    );
+
+    // 没纳管的服务、坏文件都报错。
+    assert!(plan_scaled_to_zero(plain, &"blog/nope".parse().unwrap(), ScaledToZero::Down).is_err());
+    assert!(plan_scaled_to_zero("targets: 3", &api, ScaledToZero::Down).is_err());
 }
 
 #[test]
@@ -659,6 +705,37 @@ async fn session_reads_and_writes_config_then_logout_revokes() {
         !listed.contains("AAAAbbbb"),
         "接口不能把完整 URL 还给浏览器"
     );
+
+    // 缩到 0 时的上报策略：默认 up，可以改成 down，改的是 targets 文件。
+    assert_eq!(overview["targets"][0]["scaled_to_zero"], "up");
+    let zero = |body: serde_json::Value| {
+        panel
+            .client
+            .put(format!("{}/api/targets/scaled-to-zero", panel.base))
+            .header("Cookie", &cookie)
+            .header("X-PawPulse-CSRF", "1")
+            .json(&body)
+            .send()
+    };
+    let unknown = zero(serde_json::json!({"service": "blog/nope", "scaled_to_zero": "down"}))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400, "没纳管的服务不能设");
+    let bad = zero(serde_json::json!({"service": "blog/api", "scaled_to_zero": "maybe"}))
+        .await
+        .unwrap();
+    assert!(bad.status().is_client_error());
+    let ok = zero(serde_json::json!({"service": "blog/api", "scaled_to_zero": "down"}))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 204);
+    assert!(
+        std::fs::read_to_string(panel.dir.path("targets.yaml"))
+            .unwrap()
+            .contains("scaled_to_zero: down")
+    );
+    let overview: serde_json::Value = get("/api/overview").await.unwrap().json().await.unwrap();
+    assert_eq!(overview["targets"][0]["scaled_to_zero"], "down");
 
     // 集群没同步时不允许改 targets，文件保持原样。
     let targets = panel

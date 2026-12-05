@@ -30,7 +30,7 @@ cargo build --release
 交互界面里用空格勾选、回车确认。输出的 `targets.yaml` 是一份完整的 ConfigMap 清单（`pawpulse-targets`）。
 
 - 列表里标着 `✗ 未配 readinessProbe，不能纳管` 的服务选了会报错。先给对应的工作负载补上 readinessProbe，再重新运行。
-- 生成的内容可以手工调整（`probe`、`down_after`、`sinks`），字段含义见 [README](../README.md#配置)。再次运行 `discover` 时已有条目原样保留。
+- 生成的内容可以手工调整（`probe`、`down_after`、`scaled_to_zero`、`sinks`），字段含义见 [README](../README.md#配置)。再次运行 `discover` 时已有条目原样保留。
 - 多个集群各跑一次，各生成一份。
 
 ## 2. 创建心跳
@@ -175,7 +175,7 @@ kubectl auth can-i --as=system:serviceaccount:pawpulse:pawpulse get secrets -A  
 然后确认：
 
 1. Better Stack / Pulsetic 上的心跳在一两分钟内从 Pending 变成 Up。
-2. **做一次故障演练**：挑一个不重要的 target，把它的副本数缩到 0 或让 readinessProbe 失败，约 90 秒后应该收到告警，原因里带 `ready 0/N`。恢复后心跳应回到 Up。
+2. **做一次故障演练**：挑一个不重要的 target，让它的 readinessProbe 失败（例如停掉它依赖的服务），约 90 秒后应该收到告警，原因里带 `ready 0/N`。恢复后心跳应回到 Up。手动把副本数缩到 0 同样会告警，原因是 `no backend pods: ...`；只有被 KEDA 空闲缩到 0 的服务默认算正常（见 [README](../README.md#keda-缩到-0)）。
 3. 配了指标的话，在 Better Stack 里能查到 `pawpulse_target_health`。
 
 ## 9. 强制 readinessProbe（可选）

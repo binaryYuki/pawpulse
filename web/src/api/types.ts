@@ -3,6 +3,8 @@
 export type UnitState = 'active' | 'inactive' | 'failed' | 'not_installed' | 'unsupported';
 export type Sink = 'betterstack' | 'pulsetic';
 export type ClusterStateName = 'connecting' | 'synced' | 'failed';
+/** 服务缩到 0（全集群没有后端 Pod）时上报正常（up）还是异常（down）。 */
+export type ScaledToZero = 'up' | 'down';
 
 export interface ClusterState {
   state: ClusterStateName;
@@ -24,10 +26,17 @@ export interface Overview {
     service: string;
     probe: string | null;
     down_after_secs: number;
+    scaled_to_zero: ScaledToZero;
     sinks: Array<{ sink: Sink; configured: boolean }>;
     found: boolean | null;
     ready: number | null;
     pods: number | null;
+    /** 全集群的后端 Pod 数；0 即已缩到 0。未同步或 Service 不存在时为 null。 */
+    cluster_pods: number | null;
+    /** 负责伸缩它的 KEDA ScaledObject 名；不由 KEDA 伸缩（或没检测到 KEDA）时为 null。 */
+    keda: string | null;
+    /** 由 KEDA 伸缩、但按 KEDA 的状态此刻不该没有 Pod 时的原因。 */
+    zero_fault: string | null;
   }>;
   tunnel: { mode: 'token' | 'quick' | null; state: UnitState; url: string | null };
 }
@@ -48,6 +57,11 @@ export interface Services {
 export interface SaveTargetsBody {
   services: string[];
   sinks: Sink[];
+}
+
+export interface SetScaledToZeroBody {
+  service: string;
+  scaled_to_zero: ScaledToZero;
 }
 
 export interface Heartbeats {
@@ -74,7 +88,18 @@ export interface CheckReport {
 }
 
 export type DaemonAction = 'start' | 'stop' | 'restart';
-export type LogUnit = 'daemon' | 'tunnel' | 'panel';
+export type LogUnit = 'daemon' | 'tunnel' | 'panel' | 'upgrade';
+
+export interface UpgradeInfo {
+  /** 面板自己的版本，不带 v。 */
+  current: string;
+  /** 最新发布的 tag；查询失败或使用镜像地址时为 null。 */
+  latest: string | null;
+  available: boolean;
+  /** 上一次从面板发起的升级的状态。 */
+  state: 'idle' | 'running' | 'failed';
+  error: string | null;
+}
 
 export interface LogsPage {
   lines: string[];

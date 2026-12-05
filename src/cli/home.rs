@@ -28,8 +28,8 @@ use crate::cli::style;
 use crate::config::{load_heartbeats, load_targets_file};
 use crate::host::{self, HostEnv, Settings};
 use crate::model::{
-    ConfigError, Heartbeats, ProbeKind, ProbeMode, ProbeSpec, Scheme, ServiceRef, ServiceView,
-    SinkKind, Snapshot, Target,
+    ConfigError, Heartbeats, NoPods, ProbeKind, ProbeMode, ProbeSpec, ScaledToZero, Scheme,
+    ServiceRef, ServiceView, SinkKind, Snapshot, Target,
 };
 use crate::state::availability_from;
 
@@ -575,6 +575,14 @@ pub(crate) fn probe_text(target: &Target) -> String {
     }
 }
 
+/// 缩到 0 时的上报策略，给人看的说法。
+pub(crate) fn scaled_to_zero_text(policy: ScaledToZero) -> &'static str {
+    match policy {
+        ScaledToZero::Up => "上报正常",
+        ScaledToZero::Down => "上报异常",
+    }
+}
+
 pub(crate) fn probe_spec_text(spec: &ProbeSpec) -> String {
     let what = match &spec.kind {
         ProbeKind::Http { port, path, scheme } => {
@@ -669,8 +677,29 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 vec!["集群里没有这个 Service".into()],
             ),
             (None, _) => (Span::styled("·", theme.dim()), vec![]),
-            (Some(_), Some(a)) if a.desired == 0 => {
-                (Span::styled("○", theme.dim()), vec!["没有后端 Pod".into()])
+            (Some(v), Some(a)) if a.desired == 0 => {
+                // 没有后端 Pod：KEDA 空闲缩容按策略上报；其余情况纳管后会报异常。
+                match (v.no_pods(), &row.target) {
+                    (Some(NoPods::Idle), Some(t)) => (
+                        Span::styled("○", theme.dim()),
+                        vec![format!(
+                            "KEDA 已缩到 0，{}",
+                            scaled_to_zero_text(t.scaled_to_zero)
+                        )],
+                    ),
+                    (Some(NoPods::Idle), None) => {
+                        (Span::styled("○", theme.dim()), vec!["KEDA 已缩到 0".into()])
+                    }
+                    (Some(NoPods::Fault(why)), _) => (
+                        Span::styled("●", tone(theme.red())),
+                        vec![format!("没有后端 Pod：{why}")],
+                    ),
+                    (_, Some(_)) => (
+                        Span::styled("●", theme.red()),
+                        vec!["没有后端 Pod，不由 KEDA 伸缩，按异常".into()],
+                    ),
+                    (_, None) => (Span::styled("○", theme.dim()), vec!["没有后端 Pod".into()]),
+                }
             }
             (Some(v), Some(_)) if !v.has_readiness_probe => (
                 Span::styled("✗", tone(theme.red())),

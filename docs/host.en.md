@@ -73,7 +73,7 @@ kubectl apply -f deploy/host/rbac.yaml
 scripts/host-kubeconfig.sh https://127.0.0.1:6444 > kubeconfig
 ```
 
-This ServiceAccount can only list and watch `services`, `pods`, and `endpointslices`. Copy the file to the node:
+This ServiceAccount can only list and watch `services`, `pods`, and `endpointslices`, plus KEDA's `scaledobjects` and `interceptorroutes` (used to recognise idle scale-to-zero; they do nothing without KEDA). Copy the file to the node:
 
 ```sh
 sudo install -D -m 600 -o root -g root kubeconfig /etc/pawpulse/kubeconfig
@@ -90,7 +90,7 @@ sudo pawpulse discover -o /etc/pawpulse/targets.yaml
 Space to tick, Enter to confirm. The daemon checks this file every 10 seconds, so changes take effect on save with no restart.
 
 - Selecting a Service marked `✗ 未配 readinessProbe，不能纳管` (no readinessProbe) is an error. Add a readinessProbe to the workload first.
-- You can edit the file by hand (`probe`, `down_after`, `sinks`); see the [README](../README.en.md#configuration). Existing entries are kept as-is when you rerun `discover`.
+- You can edit the file by hand (`probe`, `down_after`, `scaled_to_zero`, `sinks`); see the [README](../README.en.md#configuration). Existing entries are kept as-is when you rerun `discover`.
 - Several nodes can share one targets file: each node only evaluates what runs on it. Generate it on one node and copy it to the others.
 
 `discover` uses the daemon's kubeconfig by default (including a read-only one); pass `--kubeconfig <path>` to use another. Note that `-o` is the targets file to write, not a kubeconfig.
@@ -139,7 +139,8 @@ Run a failure drill. The two cases behave differently:
 If you would rather not SSH in for every config change, turn on the [web panel](panel.en.md) (`sudo pawpulse tunnel`).
 
 - **Pods exist but none is ready** (for example a dependency is down and the readinessProbe fails): after `down_after` (90 seconds by default) Better Stack receives `/fail` with a reason such as `timeout after 2s in 2.00s; ready 0/2; restarts 0`, and Pulsetic simply stops receiving heartbeats. Recovery is immediate once a Pod is ready again.
-- **The node no longer has any Pod of the Service** (scaled to zero, or rescheduled elsewhere): the agent stops evaluating it and stops sending heartbeats, so the alert comes from the heartbeat timing out. Do not set the heartbeat's grace period too long.
+- **The Pods were rescheduled to another node**: the agent on this node stops evaluating the Service and stops sending heartbeats, and the agent on the Pods' node takes over. If that node has no agent, the alert comes from the heartbeat timing out, so do not set the heartbeat's grace period too long.
+- **Scaled to zero** (no Pod of the Service anywhere in the cluster, for example KEDA scaling an idle app down): healthy by default, so heartbeats continue and nothing alerts. To treat it as a failure, run `sudo pawpulse target set <ns/name> --scaled-to-zero down` (or change it on the panel's Overview page). After that, staying at zero for `down_after` sends `/fail` with the reason `scaled to zero: service has no backend pods`.
 
 ## Day-to-day operations
 
@@ -147,7 +148,7 @@ If you would rather not SSH in for every config change, turn on the [web panel](
 |---|---|
 | Add or remove a target | Rerun `sudo pawpulse discover -o /etc/pawpulse/targets.yaml`, add the heartbeat URLs, then `sudo pawpulse check` |
 | Change the cluster name, node name, or log level | Edit `/etc/pawpulse/pawpulse.env`, then `sudo pawpulse service restart` |
-| Upgrade | Rerun the install command from step 1 (or run it without `--cluster` and then `sudo pawpulse service install`). Existing config is kept and the service restarts on the new version |
+| Upgrade | `sudo pawpulse upgrade` (check first with `pawpulse upgrade --check`). It downloads and verifies the latest release, replaces the binary, and restarts the daemon and the panel if they are running; existing config is kept. For an intranet or a mirror, set `PAWPULSE_BASE_URL`, as with the install script. Rerunning the install command from step 1 still works too. Run it on every node |
 | Stop / start | `sudo pawpulse service stop` / `start` |
 | Uninstall | `sudo pawpulse service uninstall`; add `--purge` to also delete `/etc/pawpulse` and the binary. Remember to pause or delete the heartbeats in Better Stack / Pulsetic |
 

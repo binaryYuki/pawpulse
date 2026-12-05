@@ -232,6 +232,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/overview", get(api::overview))
         .route("/api/services", get(api::services))
         .route("/api/targets", put(api::put_targets))
+        .route("/api/targets/scaled-to-zero", put(api::put_scaled_to_zero))
         .route(
             "/api/heartbeats",
             get(api::heartbeats).put(api::put_heartbeat),
@@ -240,6 +241,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/daemon/{action}", post(api::daemon_action))
         .route("/api/logs", get(api::logs))
         .route("/api/tunnel/off", post(api::tunnel_off))
+        .route(
+            "/api/upgrade",
+            get(api::upgrade_status).post(api::upgrade_start),
+        )
         .fallback(static_file)
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)

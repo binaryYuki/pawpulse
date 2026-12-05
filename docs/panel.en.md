@@ -82,14 +82,16 @@ ssh -L 7781:127.0.0.1:7781 <server>   # on your own machine, then open the link
 | Services | `pawpulse discover` |
 | Heartbeat URLs | editing `heartbeats.yaml` |
 | Preflight | `pawpulse check` |
-| Daemon | `pawpulse service start / stop / restart / logs` |
+| Daemon | `pawpulse service start / stop / restart / logs`, plus "升级版本" (upgrade), which is `pawpulse upgrade` |
 | Tunnel | `pawpulse tunnel status / off` |
 
 Left out on purpose: installing, uninstalling (`service install` / `uninstall`) and editing `pawpulse.env`. They either rewrite the unit or are destructive, so they stay on the command line.
 
+The upgrade button can only install the latest release from the official repository: the endpoint takes no version or download address, and the download must pass a SHA-256 check. The upgrade runs outside the panel in a transient unit (`pawpulse-upgrade`). When it finishes, the daemon and the panel both restart and you have to sign in to the panel again; if it fails the version is unchanged, and the log is under "升级" on the daemon page.
+
 Two differences from editing by hand:
 
-- Saving targets or a heartbeat URL **rewrites the whole file; comments are not kept**. Hand-written `probe`, `down_after` and similar fields on existing targets are preserved.
+- Saving targets or a heartbeat URL **rewrites the whole file; comments are not kept**. Hand-written `probe`, `down_after` and similar fields on existing targets are preserved. The Services table on the Overview page lets you choose, per Service, whether being scaled to zero by KEDA while idle is reported as healthy or as a failure (`scaled_to_zero`); that also rewrites the file. Services that KEDA does not scale show "不适用" (not applicable) in that column, because having no Pods is always a failure for them.
 - A saved heartbeat URL is only ever shown masked (host plus the last 4 characters). It cannot be read back, only replaced or cleared.
 
 ## Security

@@ -1,8 +1,11 @@
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
+import { api } from '../api/client';
 import { useOverview } from '../hooks';
+import { pushToast } from '../store';
 import { ClusterBadge, UnitBadge } from '../components/Badge';
 import { Dash, ErrorBox, KV, Loading, Notice, PageHead } from '../components/Page';
-import type { Overview, Sink } from '../api/types';
+import type { Overview, ScaledToZero, Sink } from '../api/types';
 
 const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic' };
 
@@ -92,6 +95,7 @@ function OverviewBody({ o }: { o: Overview }) {
                   <th scope="col">就绪</th>
                   <th scope="col">探测</th>
                   <th scope="col" className="num">down_after</th>
+                  <th scope="col">缩到 0 时</th>
                   <th scope="col">心跳</th>
                 </tr>
               </thead>
@@ -102,6 +106,7 @@ function OverviewBody({ o }: { o: Overview }) {
                     <td><Ready t={t} /></td>
                     <td className="mono small wrap">{t.probe ?? <Dash />}</td>
                     <td className="num mono">{t.down_after_secs}s</td>
+                    <td><ZeroPolicy t={t} /></td>
                     <td>
                       <div className="chips">
                         {t.sinks.map((s) => (
@@ -128,8 +133,65 @@ function OverviewBody({ o }: { o: Overview }) {
   );
 }
 
+const ZERO_LABEL: Record<ScaledToZero, string> = { up: '上报正常', down: '上报异常' };
+
+/**
+ * 服务被 KEDA 空闲缩到 0 时上报正常还是异常。改动写进 targets 文件，10 秒内生效。
+ * 这个设置只对由 KEDA 伸缩的服务起作用：其它服务没有 Pod 一律算异常，所以不给下拉框。
+ */
+function ZeroPolicy({ t }: { t: Overview['targets'][number] }) {
+  if (t.found === true && t.keda === null) {
+    return (
+      <span className="dim small" title="这个服务不由 KEDA 伸缩：没有 Pod 时一律按异常上报">
+        不适用
+      </span>
+    );
+  }
+  return <ZeroPolicySelect t={t} />;
+}
+
+function ZeroPolicySelect({ t }: { t: Overview['targets'][number] }) {
+  const qc = useQueryClient();
+  const set = useMutation({
+    mutationFn: (value: ScaledToZero) => api.setScaledToZero({ service: t.service, scaled_to_zero: value }),
+    onSuccess: (_, value) => {
+      pushToast('success', `${t.service} 缩到 0 时${ZERO_LABEL[value]}，10 秒内生效`);
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['overview'] }),
+  });
+  // 请求在途时先显示用户刚选的值，避免被 5 秒一次的刷新弹回去。
+  const value = set.isPending && set.variables ? set.variables : t.scaled_to_zero;
+  return (
+    <select
+      className="select-sm"
+      aria-label={`${t.service} 缩到 0 时的上报`}
+      value={value}
+      disabled={set.isPending}
+      onChange={(e) => set.mutate(e.target.value as ScaledToZero)}
+    >
+      <option value="up">正常</option>
+      <option value="down">异常</option>
+    </select>
+  );
+}
+
 function Ready({ t }: { t: Overview['targets'][number] }) {
   if (t.found === false) return <span className="err small"><span aria-hidden="true">✗ </span>集群中不存在此 Service</span>;
+  if (t.cluster_pods === 0 && (t.keda === null || t.zero_fault !== null)) {
+    return (
+      <span className="err small">
+        <span aria-hidden="true">✗ </span>
+        没有 Pod · {t.zero_fault ?? '不由 KEDA 伸缩，按异常上报'}
+      </span>
+    );
+  }
+  if (t.cluster_pods === 0) {
+    return (
+      <span className={`small ${t.scaled_to_zero === 'down' ? 'warn' : 'muted'}`}>
+        <span aria-hidden="true">○ </span>KEDA 已缩到 0 · {ZERO_LABEL[t.scaled_to_zero]}
+      </span>
+    );
+  }
   if (t.ready === null || t.pods === null) return <span className="dim small">未同步</span>;
   const pct = t.pods === 0 ? 0 : Math.min(100, (t.ready / t.pods) * 100);
   const tone = t.pods === 0 || t.ready === 0 ? 'bad' : t.ready < t.pods ? 'warn' : 'ok';
