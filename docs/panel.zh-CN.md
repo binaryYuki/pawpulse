@@ -82,14 +82,16 @@ ssh -L 7781:127.0.0.1:7781 <服务器>   # 在自己电脑上执行，然后打�
 | 选择服务 | `pawpulse discover` |
 | 心跳 URL | 编辑 `heartbeats.yaml` |
 | 体检 | `pawpulse check` |
-| 守护进程 | `pawpulse service start / stop / restart / logs` |
+| 守护进程 | `pawpulse service start / stop / restart / logs`，以及「升级版本」＝`pawpulse upgrade` |
 | Tunnel | `pawpulse tunnel status / off` |
 
 有意不放进面板的：安装、卸载（`service install` / `uninstall`）和改 `pawpulse.env`。这些要么需要重装单元，要么是破坏性的，只留在命令行。
 
+「升级版本」只能升级到官方仓库的最新发布：接口不接受版本号或下载地址，下载内容要通过 SHA-256 校验。升级在面板之外的临时单元（`pawpulse-upgrade`）里执行，完成后守护进程和面板都会重启，面板需要重新登录；失败时版本不变，日志在「守护进程」页的「升级」一栏。
+
 两点和手工编辑不同：
 
-- 面板保存 targets 或心跳 URL 时会**重写整个文件，注释不会保留**。targets 里手写的 `probe`、`down_after` 等字段原样保留。
+- 面板保存 targets 或心跳 URL 时会**重写整个文件，注释不会保留**。targets 里手写的 `probe`、`down_after` 等字段原样保留。「总览」的服务表里可以逐个设置服务被 KEDA 空闲缩到 0 时上报正常还是异常（`scaled_to_zero`），同样是重写文件；不由 KEDA 伸缩的服务这一列显示「不适用」，它们没有 Pod 时一律报异常。
 - 已保存的心跳 URL 在面板里只显示打码后的样子（主机名加末尾 4 个字符），不能再读出原文，只能覆盖或清除。
 
 ## 安全

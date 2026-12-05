@@ -25,6 +25,7 @@ mod discover {
 
     fn view(v: V<'_>) -> ServiceView {
         ServiceView {
+            total_pods: v.pods,
             service: ServiceRef::new(v.ns, v.name),
             cluster_ip: Some("10.43.0.1".parse().unwrap()),
             ports: v
@@ -51,6 +52,7 @@ mod discover {
                 scheme,
             }),
             has_readiness_probe: v.readiness,
+            keda: None,
         }
     }
 
@@ -237,6 +239,7 @@ data:
             service: sref("shop/mapped"),
             probe: None,
             down_after: Duration::from_secs(90),
+            scaled_to_zero: Default::default(),
             sinks: vec![SinkKind::Betterstack],
         }];
         assert!(build_targets(&s, &[sref("shop/mapped")], &existing, SINKS).is_err());
@@ -272,6 +275,7 @@ data:
                 timeout: Duration::from_secs(2),
             }),
             down_after: Duration::from_secs(300),
+            scaled_to_zero: Default::default(),
             sinks: vec![SinkKind::Betterstack, SinkKind::Pulsetic],
         };
         // 人工删掉了 probe 的已有条目：再次运行不能把建议的 probe 加回去。
@@ -279,11 +283,16 @@ data:
             service: sref("yugabyte/yb-tserver"),
             probe: None,
             down_after: Duration::from_secs(90),
+            scaled_to_zero: Default::default(),
             sinks: vec![SinkKind::Pulsetic],
         };
         let dropped = Target {
             service: sref("kube-system/orphan"),
             ..custom.clone()
+        };
+        let no_probe = Target {
+            scaled_to_zero: pawpulse::model::ScaledToZero::Down,
+            ..no_probe
         };
         let existing = [custom.clone(), no_probe.clone(), dropped];
         let selected = [sref("mx-space/mx-server"), sref("yugabyte/yb-tserver")];
@@ -294,6 +303,9 @@ data:
         // 非默认字段经渲染再解析后不丢失。
         let manifest = render_configmap(&targets, "n", "ns");
         assert!(manifest.contains("down_after: 5m"));
+        // 缩到 0 的策略只在非默认时写出。
+        assert_eq!(manifest.matches("scaled_to_zero:").count(), 1);
+        assert!(manifest.contains("scaled_to_zero: down"));
         let parsed = parse_targets(&extract_targets_yaml(&manifest).unwrap()).unwrap();
         assert_eq!(parsed, targets);
     }

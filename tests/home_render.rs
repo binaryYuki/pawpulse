@@ -14,6 +14,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 fn view(ns: &str, name: &str, ready: usize, desired: usize, readiness: bool) -> ServiceView {
     ServiceView {
+        total_pods: desired,
         service: ServiceRef::new(ns, name),
         cluster_ip: Some("10.43.0.1".parse().unwrap()),
         ports: vec![ServicePort {
@@ -35,6 +36,7 @@ fn view(ns: &str, name: &str, ready: usize, desired: usize, readiness: bool) -> 
         }),
         suggested_http: None,
         has_readiness_probe: readiness,
+        keda: None,
     }
 }
 

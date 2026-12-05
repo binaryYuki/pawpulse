@@ -51,6 +51,8 @@ mod state_rules {
                 probe: None,
                 probe_decides: false,
                 readiness_probe_missing: false,
+                no_pods: None,
+                scaled_to_zero: ScaledToZero::Up,
             },
             DOWN_AFTER,
         )
@@ -73,6 +75,8 @@ mod state_rules {
                 probe: Some(p),
                 probe_decides: decides,
                 readiness_probe_missing: false,
+                no_pods: None,
+                scaled_to_zero: ScaledToZero::Up,
             },
             DOWN_AFTER,
         )
@@ -164,6 +168,8 @@ mod state_rules {
                 probe: None,
                 probe_decides: false,
                 readiness_probe_missing: false,
+                no_pods: None,
+                scaled_to_zero: ScaledToZero::Up,
             },
             Duration::ZERO,
         );
@@ -230,6 +236,8 @@ mod state_rules {
                     probe: p,
                     probe_decides: false,
                     readiness_probe_missing: false,
+                    no_pods: None,
+                    scaled_to_zero: ScaledToZero::Up,
                 },
                 Duration::ZERO,
             )
@@ -271,6 +279,80 @@ mod state_rules {
         assert_eq!(b.evaluated_at, t(25));
     }
 
+    /// 没有后端 Pod 且不是 KEDA 空闲缩容：策略不起作用，一律不健康，原因写明是哪一种。
+    #[test]
+    fn no_pods_without_keda_idle_is_unhealthy_whatever_the_policy() {
+        let a = avail(0, 0);
+        let obs = |at: u64, no_pods: NoPods<'static>| Observation {
+            at: t(at),
+            avail: &a,
+            probe: None,
+            probe_decides: false,
+            readiness_probe_missing: false,
+            no_pods: Some(no_pods),
+            scaled_to_zero: ScaledToZero::Up,
+        };
+        let up = step(
+            &TargetState::initial(t(0)),
+            &obs(1, NoPods::Idle),
+            DOWN_AFTER,
+        );
+        assert_eq!(up.health, Health::Up);
+
+        for (no_pods, reason) in [
+            (
+                NoPods::Unmanaged,
+                "no backend pods: service is not scaled to zero by KEDA",
+            ),
+            (
+                NoPods::Fault("ScaledObject web is active but no pods exist"),
+                "no backend pods: ScaledObject web is active but no pods exist",
+            ),
+        ] {
+            let pending = step(&up, &obs(10, no_pods), DOWN_AFTER);
+            assert_eq!(pending.health, Health::Up, "容忍期内保持原状态");
+            let down = step(&pending, &obs(100, no_pods), DOWN_AFTER);
+            assert_eq!(down.health, Health::Down);
+            assert_eq!(down.reason.as_deref(), Some(reason));
+            // KEDA 恢复空闲状态即恢复
+            assert_eq!(
+                step(&down, &obs(101, NoPods::Idle), DOWN_AFTER).health,
+                Health::Up
+            );
+        }
+    }
+
+    /// KEDA 空闲缩到 0：就绪数为零、readinessProbe 无从判断，都不算数，只看策略。
+    #[test]
+    fn scaled_to_zero_follows_policy_only() {
+        let a = avail(0, 0);
+        let obs = |at: u64, policy: ScaledToZero| Observation {
+            at: t(at),
+            avail: &a,
+            probe: None,
+            probe_decides: false,
+            readiness_probe_missing: true,
+            no_pods: Some(NoPods::Idle),
+            scaled_to_zero: policy,
+        };
+        let s0 = TargetState::initial(t(0));
+
+        let up = step(&s0, &obs(1, ScaledToZero::Up), DOWN_AFTER);
+        assert_eq!(up.health, Health::Up);
+        assert_eq!(up.reason, None);
+        assert_eq!(up.unhealthy_since, None);
+
+        let pending = step(&up, &obs(10, ScaledToZero::Down), DOWN_AFTER);
+        assert_eq!(pending.health, Health::Up, "容忍期内保持原状态");
+        let down = step(&pending, &obs(100, ScaledToZero::Down), DOWN_AFTER);
+        assert_eq!(down.health, Health::Down);
+        assert_eq!(down.reason.as_deref(), Some(SCALED_TO_ZERO));
+
+        // 改回 up 后立即恢复。
+        let back = step(&down, &obs(110, ScaledToZero::Up), DOWN_AFTER);
+        assert_eq!(back.health, Health::Up);
+    }
+
     /// 强制要求 readinessProbe（D9）：没配就是不健康，哪怕 Pod 全部 Ready。
     #[test]
     fn missing_readiness_probe_goes_down_after_down_after_with_explicit_reason() {
@@ -281,6 +363,8 @@ mod state_rules {
             probe: None,
             probe_decides: false,
             readiness_probe_missing: missing,
+            no_pods: None,
+            scaled_to_zero: ScaledToZero::Up,
         };
         let s0 = TargetState::initial(t(0));
         let s1 = step(&s0, &obs(1, true), DOWN_AFTER);
@@ -321,9 +405,11 @@ mod state_rules {
                 pod(false, 6, true),
                 pod(true, 0, false),
             ],
+            total_pods: 3,
             workload: None,
             suggested_http: None,
             has_readiness_probe: true,
+            keda: None,
         };
         assert_eq!(
             availability_from(&view),

@@ -52,6 +52,7 @@ fn https_target(port: u16) -> Target {
             scheme: Scheme::Https,
         })),
         down_after: Duration::from_secs(90),
+        scaled_to_zero: Default::default(),
         sinks: vec![SinkKind::Betterstack],
     }
 }

@@ -20,6 +20,7 @@ fn target(sinks: Vec<SinkKind>) -> Target {
         service: svc(),
         probe: None,
         down_after: Duration::from_secs(90),
+        scaled_to_zero: Default::default(),
         sinks,
     }
 }

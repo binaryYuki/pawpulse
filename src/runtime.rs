@@ -1,7 +1,7 @@
 //! `pawpulse run`：装配发现、配置、探测、状态机和 sink。
 //!
 //! 结构：
-//! - 调度器（[`run_with`]）盯 targets 和 snapshot，为每个"本节点有 Pod 的 target"维持一个探测 task；
+//! - 调度器（[`run_with`]）盯 targets 和 snapshot，为每个"本节点有 Pod，或已缩到 0 的 target"维持一个探测 task；
 //! - 每个探测 task 独立循环：探测 → 状态机 → 样本 / 上报请求；
 //! - 上报器单独一个 task，并发调用各 sink，互不阻塞，退出时最多等 5s。
 
@@ -23,8 +23,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::collect::probe::results_to_samples;
 use crate::model::{
-    EndpointKind, Health, Heartbeats, MetricKind, ProbeMode, ProbeResult, ProbeSpec, ProbeTimings,
-    Sample, ServiceView, Sink, Snapshot, Tags, Target, TargetState,
+    EndpointKind, Health, Heartbeats, MetricKind, NoPods, ProbeMode, ProbeResult, ProbeSpec,
+    ProbeTimings, Sample, ServiceView, Sink, Snapshot, Tags, Target, TargetState,
 };
 use crate::state::{Observation, availability_from, availability_to_samples, step, transitioned};
 
@@ -222,18 +222,14 @@ fn reconcile(
 
     let desired: HashMap<_, _> = targets
         .iter()
-        .filter(|t| {
-            snapshot
-                .get(&t.service)
-                .is_some_and(|v| !v.local_pods.is_empty())
-        })
+        .filter(|t| snapshot.get(&t.service).is_some_and(should_evaluate))
         .map(|t| (t.service.clone(), t))
         .collect();
 
     running.retain(|service, r| {
         let keep = desired.get(service).is_some_and(|t| **t == r.target);
         if !keep {
-            debug!(%service, "停止探测 task（target 被移除、被修改或本节点已无 Pod）");
+            debug!(%service, "停止探测 task（target 被移除、被修改，或 Pod 都在别的节点上）");
             r.handle.abort();
         }
         keep
@@ -261,6 +257,37 @@ fn reconcile(
     }
 }
 
+/// 本节点是否负责评估这个 Service：本节点有它的 Pod，或者它在全集群没有后端 Pod。
+///
+/// 没有后端 Pod 时每个节点的 agent 都会上报：没有哪个节点"拥有"一个不存在的 Pod，
+/// 而只让其中一个节点上报就得引入选主。Pod 都在别的节点上时仍然不评估。
+fn should_evaluate(view: &ServiceView) -> bool {
+    view.total_pods == 0 || !view.local_pods.is_empty()
+}
+
+/// 没有后端 Pod 的原因变化时记一条日志（进入、原因改变、恢复）。
+fn log_no_pods(service: &crate::model::ServiceRef, target: &Target, no_pods: Option<NoPods<'_>>) {
+    match no_pods {
+        Some(NoPods::Idle) => info!(
+            %service,
+            report = target.scaled_to_zero.as_str(),
+            "Service 被 KEDA 空闲缩到 0，按 scaled_to_zero 策略上报"
+        ),
+        Some(NoPods::Unmanaged) => warn!(
+            %service,
+            down_after = %humantime::format_duration(target.down_after),
+            "Service 在全集群没有后端 Pod，且不由 KEDA 伸缩：按异常处理"
+        ),
+        Some(NoPods::Fault(why)) => warn!(
+            %service,
+            why,
+            down_after = %humantime::format_duration(target.down_after),
+            "Service 没有后端 Pod，而 KEDA 的状态说明不该为零：按异常处理"
+        ),
+        None => info!(%service, "Service 重新有了后端 Pod，恢复按就绪后端数判定"),
+    }
+}
+
 /// 单个 target 的评估循环。被 abort 即结束。
 ///
 /// 每个评估周期：读本节点就绪后端数 →（按需）探测 → 状态机 → 样本 / 上报请求。
@@ -284,27 +311,45 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
 
     let mut state = TargetState::initial(ctx.clock.now());
     let mut warned_probe_missing = false;
+    // 上一轮"没有后端 Pod"的原因（owned，便于跨轮比较）。
+    let mut last_no_pods: Option<Option<String>> = None;
 
     loop {
         tokio::select! {
             _ = eval_tick.tick() => {
                 let view = ctx.snapshot.borrow().as_ref().and_then(|s| s.get(&service).cloned());
-                let Some(view) = view.filter(|v| !v.local_pods.is_empty()) else {
+                let Some(view) = view.filter(should_evaluate) else {
                     // 调度器随后会停掉本 task；这一轮不评估。
                     continue;
                 };
                 let avail = availability_from(&view);
 
+                // 没有后端 Pod：没有 Pod 可探测，也无从判断 readinessProbe，只看原因（见 NoPods）。
+                let no_pods = view.no_pods();
+                let scaled_to_zero = no_pods.is_some();
+                let key = no_pods.map(|n| match n {
+                    NoPods::Idle => "idle".to_owned(),
+                    NoPods::Unmanaged => String::new(),
+                    NoPods::Fault(why) => why.to_owned(),
+                });
+                if key != last_no_pods.clone().unwrap_or(None) {
+                    log_no_pods(&service, &target, no_pods);
+                    last_no_pods = Some(key);
+                }
+
                 // always：每轮都探测。on_failure：只在就绪后端为零时探测，用来说明原因。
                 let round = match &target.probe {
-                    Some(spec) if spec.mode == ProbeMode::Always || avail.ready == 0 => {
+                    Some(spec)
+                        if !scaled_to_zero
+                            && (spec.mode == ProbeMode::Always || avail.ready == 0) =>
+                    {
                         Some(probe_round(&target, spec, &view, &ctx.probe).await)
                     }
                     _ => None,
                 };
                 // 强制要求后端配 readinessProbe：没配就按不健康处理，持续 down_after 后报 Down。
-                let probe_missing = !view.has_readiness_probe;
-                if probe_missing != warned_probe_missing {
+                let probe_missing = !scaled_to_zero && !view.has_readiness_probe;
+                if !scaled_to_zero && probe_missing != warned_probe_missing {
                     if probe_missing {
                         error!(
                             %service,
@@ -323,6 +368,8 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
                     probe: round.as_ref().map(|r| &r.worst),
                     probe_decides: target.probe_decides(),
                     readiness_probe_missing: probe_missing,
+                    no_pods,
+                    scaled_to_zero: target.scaled_to_zero,
                 };
                 let next = step(&state, &obs, target.down_after);
                 let changed = transitioned(&state, &next);
@@ -330,13 +377,16 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
 
                 if let Some(tx) = &ctx.samples {
                     let mut samples = availability_to_samples(&state, &tags);
-                    samples.push(Sample {
-                        name: "pawpulse_target_readiness_probe",
-                        kind: MetricKind::Gauge,
-                        value: if probe_missing { 0.0 } else { 1.0 },
-                        tags: tags.clone(),
-                        at: now,
-                    });
+                    // 缩到 0 时没有 Pod，合规与否未知，不上报这一项。
+                    if !scaled_to_zero {
+                        samples.push(Sample {
+                            name: "pawpulse_target_readiness_probe",
+                            kind: MetricKind::Gauge,
+                            value: if probe_missing { 0.0 } else { 1.0 },
+                            tags: tags.clone(),
+                            at: now,
+                        });
+                    }
                     if let Some(round) = &round {
                         samples.extend(results_to_samples(&round.worst, tags.clone()));
                         if let Some(r) = &round.cluster_ip {

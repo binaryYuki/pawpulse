@@ -14,8 +14,8 @@ use clap::Args;
 pub use crate::config::extract_targets_yaml;
 use crate::config::{TARGETS_KEY, parse_targets};
 use crate::model::{
-    DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, ProbeKind, ProbeMode, ProbeSpec, Scheme,
-    ServicePort, ServiceRef, ServiceView, SinkKind, Target,
+    DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, ProbeKind, ProbeMode, ProbeSpec,
+    ScaledToZero, Scheme, ServicePort, ServiceRef, ServiceView, SinkKind, Target,
 };
 
 #[derive(Debug, Clone, Args)]
@@ -237,6 +237,7 @@ pub fn build_targets(
             // 没有端口的 Service 不生成探测，只看就绪后端数。
             probe: suggest_probe(view),
             down_after: DEFAULT_DOWN_AFTER,
+            scaled_to_zero: ScaledToZero::default(),
             sinks: default_sinks.to_vec(),
         });
     }
@@ -286,6 +287,12 @@ pub fn render_targets(targets: &[Target]) -> String {
                 humantime::format_duration(t.down_after)
             ));
         }
+        if t.scaled_to_zero != ScaledToZero::default() {
+            s.push_str(&format!(
+                "    scaled_to_zero: {}\n",
+                t.scaled_to_zero.as_str()
+            ));
+        }
         let sinks = t
             .sinks
             .iter()
@@ -307,7 +314,7 @@ pub fn render_configmap(targets: &[Target], name: &str, namespace: &str) -> Stri
     let mut s = format!(
         "# 由 `pawpulse discover` 生成。Up/Down 默认由本节点就绪后端数决定；probe 只在就绪数为零时运行，\n\
          # 用来说明原因。后端必须配 readinessProbe，没配的 Service 不能纳管，运行时会报 Down。\n\
-         # 可以手工调整 probe / down_after / sinks，再次运行 discover 时已有条目会原样保留。\n\
+         # 可以手工调整 probe / down_after / scaled_to_zero / sinks，再次运行 discover 时已有条目会原样保留。\n\
          apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {name}\n  namespace: {namespace}\n\
          data:\n  {TARGETS_KEY}: |\n"
     );

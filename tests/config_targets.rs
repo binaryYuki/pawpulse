@@ -5,7 +5,7 @@ mod config_targets {
     use std::time::Duration;
 
     use pawpulse::config::parse_targets;
-    use pawpulse::model::{ProbeKind, ProbeMode, Scheme, ServiceRef, SinkKind};
+    use pawpulse::model::{ProbeKind, ProbeMode, ScaledToZero, Scheme, ServiceRef, SinkKind};
 
     const EXAMPLE: &str = r#"
 targets:
@@ -75,6 +75,7 @@ targets:
         assert_eq!(p.interval, Duration::from_secs(10));
         assert_eq!(p.timeout, Duration::from_secs(2));
         assert_eq!(t.down_after, Duration::from_secs(120));
+        assert_eq!(t.scaled_to_zero, ScaledToZero::Up, "缺省：缩到 0 算正常");
         assert!(t.probe_decides());
         assert_eq!(t.eval_interval(), Duration::from_secs(10));
     }
@@ -103,6 +104,24 @@ targets:
                 .to_string()
                 .contains("fail_threshold")
         );
+    }
+
+    #[test]
+    fn scaled_to_zero_可设为_down_未知取值被拒绝() {
+        let y = |v: &str| {
+            format!(
+                "targets:\n  - service: a/b\n    scaled_to_zero: {v}\n    sinks: [betterstack]\n"
+            )
+        };
+        assert_eq!(
+            parse_targets(&y("down")).unwrap()[0].scaled_to_zero,
+            ScaledToZero::Down
+        );
+        assert_eq!(
+            parse_targets(&y("up")).unwrap()[0].scaled_to_zero,
+            ScaledToZero::Up
+        );
+        assert!(parse_targets(&y("ignore")).is_err());
     }
 
     #[test]

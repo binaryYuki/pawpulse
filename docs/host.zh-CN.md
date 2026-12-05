@@ -73,7 +73,7 @@ kubectl apply -f deploy/host/rbac.yaml
 scripts/host-kubeconfig.sh https://127.0.0.1:6444 > kubeconfig
 ```
 
-这个 ServiceAccount 只能 list/watch `services`、`pods`、`endpointslices`。把生成的文件拷到节点：
+这个 ServiceAccount 只能 list/watch `services`、`pods`、`endpointslices`，以及 KEDA 的 `scaledobjects`、`interceptorroutes`（用来识别空闲缩到 0，没装 KEDA 时不起作用）。把生成的文件拷到节点：
 
 ```sh
 sudo install -D -m 600 -o root -g root kubeconfig /etc/pawpulse/kubeconfig
@@ -90,7 +90,7 @@ sudo pawpulse discover -o /etc/pawpulse/targets.yaml
 空格勾选、回车确认。守护进程每 10 秒检查一次这个文件，保存后自动生效，不用重启。
 
 - 标着 `✗ 未配 readinessProbe，不能纳管` 的服务选了会报错，先给工作负载补上 readinessProbe。
-- 文件可以手工改（`probe`、`down_after`、`sinks`），字段含义见 [README](../README.md#配置)。再次运行 `discover` 时已有条目原样保留。
+- 文件可以手工改（`probe`、`down_after`、`scaled_to_zero`、`sinks`），字段含义见 [README](../README.md#配置)。再次运行 `discover` 时已有条目原样保留。
 - 多个节点用同一份 targets 即可：每个节点只会评估后端在自己身上的那些。在一个节点上生成，再分发到其它节点。
 
 `discover` 默认使用守护进程的那份 kubeconfig（包括只读的）；要换一份就加 `--kubeconfig <路径>`。注意 `-o` 是要写入的 targets 文件，不是 kubeconfig。
@@ -137,7 +137,8 @@ pawpulse service logs       # 跟随日志，Ctrl-C 退出
 建议做一次故障演练，两种情况表现不同：
 
 - **Pod 还在但都不就绪**（例如依赖挂了导致 readinessProbe 失败）：`down_after`（默认 90 秒）之后 Better Stack 收到 `/fail`，原因形如 `timeout after 2s in 2.00s; ready 0/2; restarts 0`；Pulsetic 则是停止收到心跳。恢复就绪后立即恢复。
-- **本节点上已经没有这个服务的 Pod**（缩到 0 副本、Pod 被调度走）：agent 不再评估它，也不再发心跳，告警来自心跳超时。所以心跳的 grace 不要设得太长。
+- **Pod 被调度到了别的节点**：本节点的 agent 不再评估它，也不再发心跳，由 Pod 所在节点的 agent 接手；那个节点上没有 agent 时，告警来自心跳超时。所以心跳的 grace 不要设得太长。
+- **缩到 0 副本**（全集群没有这个服务的 Pod，例如 KEDA 空闲缩容）：默认算正常，心跳照常发，不会告警。要把它当故障，执行 `sudo pawpulse target set <ns/name> --scaled-to-zero down`（或在面板「总览」里改），之后缩到 0 持续 `down_after` 就会收到 `/fail`，原因是 `scaled to zero: service has no backend pods`。
 
 ## 日常操作
 
@@ -145,7 +146,7 @@ pawpulse service logs       # 跟随日志，Ctrl-C 退出
 |---|---|
 | 增删 target | 重新运行 `sudo pawpulse discover -o /etc/pawpulse/targets.yaml`，补上心跳 URL，`sudo pawpulse check` |
 | 改集群名、节点名、日志级别 | 编辑 `/etc/pawpulse/pawpulse.env`，然后 `sudo pawpulse service restart` |
-| 升级 | 重新执行第 1 步的安装命令（不带 `--cluster` 也行，然后 `sudo pawpulse service install`）。已有配置原样保留，服务会重启到新版本 |
+| 升级 | `sudo pawpulse upgrade`（先看有没有新版本：`pawpulse upgrade --check`）。它下载并校验最新发布的二进制，替换后重启在跑的守护进程和面板，已有配置原样保留。内网或镜像站：设置 `PAWPULSE_BASE_URL`，含义与安装脚本相同。也可以照旧重新执行第 1 步的安装命令。多节点要逐台执行 |
 | 停止 / 启动 | `sudo pawpulse service stop` / `start` |
 | 卸载 | `sudo pawpulse service uninstall`；加 `--purge` 连同 `/etc/pawpulse` 和二进制一起删除。记得在 Better Stack / Pulsetic 上暂停或删除心跳 |
 

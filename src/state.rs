@@ -3,7 +3,8 @@
 use std::time::{Duration, SystemTime};
 
 use crate::model::{
-    Availability, Health, MetricKind, ProbeResult, Sample, ServiceView, Tags, TargetState,
+    Availability, Health, MetricKind, NoPods, ProbeResult, Sample, ScaledToZero, ServiceView, Tags,
+    TargetState,
 };
 
 /// 一次评估的输入。
@@ -19,6 +20,11 @@ pub struct Observation<'a> {
     pub probe_decides: bool,
     /// 后端 Pod 没配 readinessProbe。此时 Ready 不代表业务可用，按不健康处理（强制要求配探针）。
     pub readiness_probe_missing: bool,
+    /// 全集群没有后端 Pod 时为 `Some`：此时就绪数、探测、readinessProbe 都无从谈起，
+    /// 健康与否只看"为什么没有 Pod"。
+    pub no_pods: Option<NoPods<'a>>,
+    /// target 的缩到 0 策略，只在 [`NoPods::Idle`] 时起作用。
+    pub scaled_to_zero: ScaledToZero,
 }
 
 /// 不做 IO、不读时钟。
@@ -26,13 +32,19 @@ pub struct Observation<'a> {
 /// 规则：
 /// - 不健康 = 本节点就绪后端数为零，或（`probe_decides` 且本轮探测失败），
 ///   或后端 Pod 没配 readinessProbe；
+/// - 全集群没有后端 Pod（`no_pods` 为 `Some`）时以上都不看：
+///   KEDA 空闲缩容按策略（`Up` 健康，`Down` 不健康）；不归 KEDA 管、或 KEDA 状态说明不该为零，都不健康；
 /// - 不健康**持续** `down_after` 才进入 `Down`。这是时间上的容忍，而不是计数：
 ///   同一份就绪状态被多读几次不代表又失败了几次；
 /// - 任一次健康的评估进入 `Up`；
 /// - 未达容忍时间时保持原 health（`Unknown` 仍为 `Unknown`）。
 pub fn step(prev: &TargetState, obs: &Observation<'_>, down_after: Duration) -> TargetState {
     let probe_failed = obs.probe_decides && obs.probe.is_some_and(|p| !p.ok);
-    let unhealthy = obs.avail.ready == 0 || probe_failed || obs.readiness_probe_missing;
+    let unhealthy = match obs.no_pods {
+        Some(NoPods::Idle) => obs.scaled_to_zero == ScaledToZero::Down,
+        Some(NoPods::Unmanaged | NoPods::Fault(_)) => true,
+        None => obs.avail.ready == 0 || probe_failed || obs.readiness_probe_missing,
+    };
 
     let unhealthy_since = unhealthy.then(|| prev.unhealthy_since.unwrap_or(obs.at));
 
@@ -49,6 +61,12 @@ pub fn step(prev: &TargetState, obs: &Observation<'_>, down_after: Duration) -> 
         obs.at
     };
     let reason = (health == Health::Down).then(|| {
+        match obs.no_pods {
+            Some(NoPods::Idle) => return SCALED_TO_ZERO.to_owned(),
+            Some(NoPods::Unmanaged) => return NO_PODS_UNMANAGED.to_owned(),
+            Some(NoPods::Fault(why)) => return format!("{NO_PODS_PREFIX}{why}"),
+            None => {}
+        }
         let detail = format_reason(obs.probe, obs.avail);
         if obs.readiness_probe_missing {
             format!("{NO_READINESS_PROBE}; {detail}")
@@ -67,6 +85,15 @@ pub fn step(prev: &TargetState, obs: &Observation<'_>, down_after: Duration) -> 
         reason,
     }
 }
+
+/// KEDA 空闲缩到 0 且策略为 `down` 时的 Down 原因。
+pub const SCALED_TO_ZERO: &str = "scaled to zero: service has no backend pods";
+
+/// 没有后端 Pod、且不由 KEDA 伸缩时的 Down 原因。
+pub const NO_PODS_UNMANAGED: &str = "no backend pods: service is not scaled to zero by KEDA";
+
+/// 由 KEDA 伸缩但状态不对时，Down 原因的开头，后接 KEDA 一侧的说明。
+pub const NO_PODS_PREFIX: &str = "no backend pods: ";
 
 /// 后端没配 readinessProbe 时，Down 原因的开头。
 pub const NO_READINESS_PROBE: &str = "no readinessProbe configured on backend pods";

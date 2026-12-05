@@ -120,6 +120,9 @@ fn discovery_node_filter() {
     assert_eq!(names(&b[&web]), ["web-6d5f7c9b8-bbbbb"]);
     let none = snapshot(Some("zzz"));
     assert!(none[&web].local_pods.is_empty());
+    // 全集群后端数不受节点过滤影响：Pod 都在别的节点上不等于缩到 0。
+    assert_eq!(none[&web].total_pods, snapshot(None)[&web].local_pods.len());
+    assert_eq!(none[&web].no_pods(), None);
     // 过滤不影响从全部后端得到的 workload / suggested_http
     assert!(none[&web].workload.is_some());
     assert!(none[&web].suggested_http.is_some());

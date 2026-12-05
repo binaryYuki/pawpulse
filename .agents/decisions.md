@@ -123,6 +123,48 @@ D8 把 Up/Down 交给 Pod 的 Ready 条件，没配 readinessProbe 的服务 Rea
 
 验证：在"k3s 容器 + 带 systemd 的 Debian 容器"里跑通了 `tunnel --quick`（真实下载 cloudflared、真实经 trycloudflare.com 访问）、一次性登录、选择服务、心跳 URL、体检、重启守护进程、日志、关闭 tunnel。没有覆盖：`token` 模式对真实 Cloudflare 账号、amd64、新的 `web.yml` 与改动后的 `release.yml` 在 GitHub 上的实际运行。
 
+### D12. 缩到 0 时上报正常还是异常，按 target 可配（2026-12-04，用户决定）
+
+起因：集群引入了 KEDA + HTTP Add-on，没人访问的服务会被缩到 0。按 D8，这时没有任何节点评估它，心跳停发，监控平台按超时告警——空闲缩容被当成了故障。
+
+- **新字段 `scaled_to_zero: up | down`，默认 `up`**（用户指定默认正常）。`up`：缩到 0 时照常上报 Up；`down`：按不健康处理，持续 `down_after` 后报 Down，原因 `scaled to zero: service has no backend pods`。
+- **"缩到 0"的定义：Service 存在，且全集群没有任何后端 Pod**（`ServiceView.total_pods == 0`，不按节点过滤）。Pod 都在别的节点上不算，仍按 D8 不评估。
+- **缩到 0 时每个节点的 agent 都上报。** 没有哪个节点拥有一个不存在的 Pod；只让一个节点上报就得引入选主，不值得。代价是 N 个节点各发一份相同的心跳。
+- 缩到 0 期间不探测、不判 readinessProbe 合规（没有 Pod 无从判断），也不上报 `pawpulse_target_readiness_probe`。被唤醒后新 Pod 还没就绪的那段时间由 `down_after` 容忍。
+- **设置入口**：`pawpulse target set <ns/name> --scaled-to-zero up|down`（新子命令 `target`，另有 `list`）；面板「总览」服务表里的下拉框（`PUT /api/targets/scaled-to-zero`）。两者共用纯函数 `plan_scaled_to_zero`，写回时保持原文件的形式（纯 targets.yaml 或 ConfigMap 清单）。
+- **没有做：读工作负载的副本数。** 那需要给 agent 加 `apps` 的 RBAC（两种部署方式的现有安装都要改），还要在没有 Pod 时把 Service 对回工作负载。后果是工作负载被删、Pod 因配额或准入策略建不出来时，和缩到 0 无法区分，默认会报正常。已写进 README 的已知限制。
+
+行为变化：升级后，已纳管的服务缩到 0 不再因心跳超时而告警。依赖这一点的服务要显式设 `scaled_to_zero: down`。
+
+> D13 修订了本条：策略只对由 KEDA 伸缩的 Service 起作用，"没有读副本数"的限制也由 KEDA 的状态补上了。
+
+### D13. KEDA 支持做成自动启用的可选模块；没有 KEDA 时没有 Pod 就是故障（2026-12-04，用户决定）
+
+起因：D12 按"全集群没有后端 Pod"认定缩到 0，分不出空闲缩容和故障（工作负载被删、Pod 建不出来、该唤醒没唤醒）。用户要求把 KEDA 支持做成插件：检测到 KEDA 才区分这些情况，没有 KEDA 时缩到 0 也算报错。
+
+- **形态：内置模块 `discovery::keda`，不是外部插件，也没有开关。** 启动时及之后每 60 秒检测（对两种对象各 list 一条）；两种都读得到才启用，起两个 reflector。404（没装）、403（没权限，或没装又没授权，apiserver 分不出来）都按"没有 KEDA"处理，即失败时偏向报警。`check` 会说明开关状态。
+- **判定改为三分**（`NoPods`）：不由 KEDA 伸缩 → 不健康；KEDA 空闲缩容 → 按 D12 的 `scaled_to_zero` 策略；由 KEDA 伸缩但状态说明不该为零 → 不健康，原因带 KEDA 一侧的说明。都经过 `down_after`。
+- **Service 与 KEDA 的关联**（按用户集群的实际对象确认，HTTP Add-on 0.16）：`InterceptorRoute`（`http.keda.sh/v1beta1`）的 `spec.target.service` 指向 Service；同 namespace 里 trigger 的 `metadata.interceptorRoute` 等于路由名的 `ScaledObject` 负责伸缩。只有路由、没有 `ScaledObject` 的不算。
+- **"不该为零"的条件**，依次：路由 `Ready=False`；`ScaledObject` `Ready=False`；（`Paused=True` 视为说得通）；`minReplicaCount > 0` 且没有 `idleReplicaCount: 0`；`Active=True`。
+- **不读工作负载**，所以仍然不需要 `apps` 权限。新增的 RBAC 只有 `keda.sh/scaledobjects` 与 `http.keda.sh/interceptorroutes` 的 list/watch；不读 `TriggerAuthentication` 和 Secret。trigger 的 metadata 反序列化时只取 `interceptorRoute` 一个键，其余（可能含连接信息）不进内存。
+- **没有做**：旧的 `HTTPScaledObject`（CRD 还在但 main 分支已移除，字段没能核实）；不经 HTTP Add-on 的 `ScaledObject`（没有 Pod 时无法不读工作负载就把 Service 对上去）。这两类服务没有 Pod 时报 Down。
+- **interceptor 自动检查，不自动纳管**（用户问过为什么不在升级时自动纳管）：纳管需要一个只有用户能在监控平台上创建的心跳 URL，升级时悄悄改 targets 文件也不合适。改为在模块里直接看 interceptor 有没有就绪的 Pod（靠 chart 给它的 `ScaledObject` 打的 `app.kubernetes.io/name=http-add-on`、`component=interceptor` 两个 label 找到 Deployment，再按 ownerReference 数 Pod）；一个都没有时，所有由 KEDA 伸缩的服务缩到 0 都算异常，原因 `KEDA HTTP interceptor <ns>/<name> has no ready pods`。告警走各服务已有的心跳。
+- **覆盖不到**：external scaler 自身坏了；interceptor 的自动伸缩被关掉（没有带 label 的 `ScaledObject`）。
+
+行为变化（相对 D12）：不由 KEDA 伸缩的服务没有后端 Pod 时，由"报正常"变为"持续 `down_after` 后报 Down"，且每个节点都会发 `/fail`。升级的安装要重新 apply RBAC，否则 KEDA 支持不启用。
+
+验证：纯函数与运行时用例（`tests/discovery_keda.rs` 等）覆盖了关联与判定；检测循环和 reflector 没有对真实集群跑过。
+
+### D14. `pawpulse upgrade` 与面板的"升级版本"按钮（2026-12-05，用户要求）
+
+- **命令**：`pawpulse upgrade [--check] [--version <tag>] [--force] [--no-restart]`。与 `install.sh` 同一条路：下载当前平台的 tar.gz 和 `SHA256SUMS`，校验一致才继续；新二进制先跑 `--version` 确认自报版本与 tag 相符，再拷到目标旁边 `rename` 覆盖。之后 `systemctl try-restart` 在跑的守护进程和面板。
+- **最新版本**读 `releases/latest` 的重定向，不走有频率限制的 GitHub API。不带 `--version` 时只在确实更新时才装（不会自动降级）。支持 `PAWPULSE_BASE_URL`，此时事先不知道版本，下载后按新二进制自报的版本比较。
+- **解压用系统的 `tar`**，只解出 `pawpulse` 一个成员，没有为此引入 tar/gzip 依赖。
+- **面板**：`GET /api/upgrade`（当前版本、最新版本、上次升级的状态；最新版本缓存 10 分钟）、`POST /api/upgrade`。面板的单元是 `ProtectSystem=strict`，写不了 `/usr/local/bin`，升级过程还要重启面板自己，所以用 `systemd-run --unit=pawpulse-upgrade` 起一个临时单元在沙箱外执行 `pawpulse upgrade`；日志页可以看这个单元的日志。**接口不接受版本号或下载地址**：面板被人拿到也只能装官方最新版。
+- 容器部署（检测到 `KUBERNETES_SERVICE_HOST`）拒绝执行：二进制在镜像里。
+
+验证：在 macOS 上对 GitHub 跑了 `--check`，对本地 HTTP 镜像跑了"版本相同不改动 / `--force` 替换 / 校验和不符中止"。没有验证：Linux 上重启单元的那一步、面板经 `systemd-run` 发起的整条链路。
+
 ## 待确认（需要人来验证或决定）
 
 ### Q1. Pulsetic 是否有创建心跳的 API、是否有显式失败端点

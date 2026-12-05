@@ -9,9 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use pawpulse::model::{
-    EndpointKind, Health, PodView, ProbeKind, ProbeMode, ProbeResult, ProbeSpec, ProbeTimings,
-    Sample, ServicePort, ServiceRef, ServiceView, Sink, SinkError, SinkKind, Snapshot, Tags,
-    Target, TargetState,
+    EndpointKind, Health, KedaScale, PodView, ProbeKind, ProbeMode, ProbeResult, ProbeSpec,
+    ProbeTimings, Sample, ScaledToZero, ServicePort, ServiceRef, ServiceView, Sink, SinkError,
+    SinkKind, Snapshot, Tags, Target, TargetState,
 };
 use pawpulse::runtime::{Deps, ProbeFn, run_with};
 use tokio::sync::{mpsc, watch};
@@ -76,6 +76,7 @@ fn target(name: &str, down_after: u64) -> Target {
         service: ServiceRef::new("ns", name),
         probe: None,
         down_after: Duration::from_secs(down_after),
+        scaled_to_zero: Default::default(),
         sinks: vec![SinkKind::Betterstack],
     }
 }
@@ -104,6 +105,7 @@ fn view(name: &str, pod_ips: &[&str]) -> (ServiceRef, ServiceView) {
         })
         .collect();
     let v = ServiceView {
+        total_pods: pod_ips.len(),
         service: service.clone(),
         cluster_ip: None,
         ports: vec![ServicePort {
@@ -114,6 +116,7 @@ fn view(name: &str, pod_ips: &[&str]) -> (ServiceRef, ServiceView) {
         workload: None,
         suggested_http: None,
         has_readiness_probe: true,
+        keda: None,
     };
     (service, v)
 }
@@ -123,6 +126,30 @@ fn view_not_ready(name: &str, pod_ips: &[&str]) -> (ServiceRef, ServiceView) {
     let (s, mut v) = view(name, pod_ips);
     v.local_pods.iter_mut().for_each(|p| p.ready = false);
     (s, v)
+}
+
+/// 本节点没有 Pod，但别的节点上有 `total` 个。
+fn view_elsewhere(name: &str, total: usize) -> (ServiceRef, ServiceView) {
+    let (s, mut v) = view(name, &[]);
+    v.total_pods = total;
+    (s, v)
+}
+
+/// 全集群没有 Pod，由 KEDA 伸缩；`fault` 为 `None` 表示空闲缩容。
+fn view_keda_zero(name: &str, fault: Option<&str>) -> (ServiceRef, ServiceView) {
+    let (s, mut v) = view(name, &[]);
+    v.keda = Some(KedaScale {
+        scaled_object: name.to_owned(),
+        zero_fault: fault.map(str::to_owned),
+    });
+    (s, v)
+}
+
+fn scaled_to_zero_target(name: &str, down_after: u64, policy: ScaledToZero) -> Target {
+    Target {
+        scaled_to_zero: policy,
+        ..with_probe(name, down_after, ProbeMode::OnFailure)
+    }
 }
 
 fn snapshot(views: Vec<(ServiceRef, ServiceView)>) -> Option<Snapshot> {
@@ -490,15 +517,151 @@ async fn target_without_local_pods_stops_reporting_and_is_not_down() {
     sleep(secs(1)).await;
 
     h.snapshot
-        .send(snapshot(vec![view("a", &[]), view("b", &[POD_B])]))
+        .send(snapshot(vec![view_elsewhere("a", 2), view("b", &[POD_B])]))
         .unwrap();
     sleep(secs(130)).await;
     assert_eq!(
         sink.for_service("ns/a"),
         vec![Health::Up],
-        "本节点无 Pod：不上报，也不判 Down"
+        "Pod 都在别的节点上：不上报，也不判 Down"
     );
     assert_eq!(sink.for_service("ns/b").len(), 3);
+}
+
+/// KEDA 空闲缩到 0，默认策略：照常上报 Up，不探测，也不因为"没配 readinessProbe"报 Down。
+#[tokio::test(start_paused = true)]
+async fn scaled_to_zero_reports_up_by_default() {
+    let sink = Arc::new(RecordingSink::default());
+    let mut h = start(
+        vec![scaled_to_zero_target("a", 0, ScaledToZero::Up)],
+        snapshot(vec![view_keda_zero("a", None)]),
+        vec![sink.clone()],
+    );
+
+    sleep(secs(1)).await;
+    assert_eq!(sink.for_service("ns/a"), vec![Health::Up], "启动时已缩到 0");
+    sleep(secs(120)).await;
+    assert_eq!(sink.for_service("ns/a"), vec![Health::Up; 3], "心跳照常");
+    assert_eq!(h.probe_count(), 0, "没有 Pod 可探测");
+    let batch = h.samples.try_recv().unwrap();
+    assert!(
+        batch
+            .iter()
+            .all(|s| s.name != "pawpulse_target_readiness_probe"),
+        "没有 Pod 时不上报 readinessProbe 合规指标"
+    );
+}
+
+/// 运行中被缩到 0 再被唤醒：全程 Up；唤醒后新 Pod 还没就绪的那段时间由 down_after 容忍。
+#[tokio::test(start_paused = true)]
+async fn scale_to_zero_and_back_stays_up_within_tolerance() {
+    let sink = Arc::new(RecordingSink::default());
+    let h = start(
+        vec![scaled_to_zero_target("a", 90, ScaledToZero::Up)],
+        snapshot(vec![view("a", &[POD_A])]),
+        vec![sink.clone()],
+    );
+    sleep(secs(1)).await;
+
+    h.snapshot
+        .send(snapshot(vec![view_keda_zero("a", None)]))
+        .unwrap();
+    sleep(secs(200)).await;
+    h.snapshot
+        .send(snapshot(vec![view_not_ready("a", &[POD_A])]))
+        .unwrap();
+    sleep(secs(40)).await; // 冷启动 40s，小于 down_after
+    h.snapshot
+        .send(snapshot(vec![view("a", &[POD_A])]))
+        .unwrap();
+    sleep(secs(60)).await;
+
+    let seen = sink.for_service("ns/a");
+    assert!(seen.len() >= 4, "缩到 0 期间心跳不能断：{seen:?}");
+    assert!(seen.iter().all(|h| *h == Health::Up), "{seen:?}");
+}
+
+/// 策略为 down：缩到 0 持续 down_after 后报 Down 并说明原因；有 Pod 就绪后恢复。
+#[tokio::test(start_paused = true)]
+async fn scaled_to_zero_reports_down_when_configured() {
+    let sink = Arc::new(RecordingSink::default());
+    let h = start(
+        vec![scaled_to_zero_target("a", 30, ScaledToZero::Down)],
+        snapshot(vec![view("a", &[POD_A])]),
+        vec![sink.clone()],
+    );
+    sleep(secs(1)).await;
+
+    h.snapshot
+        .send(snapshot(vec![view_keda_zero("a", None)]))
+        .unwrap();
+    sleep(secs(20)).await; // t=21：15s 首次看到，容忍期内
+    assert_eq!(sink.for_service("ns/a"), vec![Health::Up]);
+    sleep(secs(30)).await; // t=51：45s 时满 30s
+    assert_eq!(sink.for_service("ns/a").last(), Some(&Health::Down));
+    assert_eq!(
+        sink.last_reason("ns/a").as_deref(),
+        Some("scaled to zero: service has no backend pods")
+    );
+    assert_eq!(h.probe_count(), 0);
+
+    h.snapshot
+        .send(snapshot(vec![view("a", &[POD_A])]))
+        .unwrap();
+    sleep(secs(15)).await;
+    assert_eq!(sink.for_service("ns/a").last(), Some(&Health::Up));
+}
+
+/// 没有后端 Pod、又不由 KEDA 伸缩（或没检测到 KEDA）：策略是 up 也按异常，持续 down_after 后报 Down。
+#[tokio::test(start_paused = true)]
+async fn no_pods_without_keda_reports_down() {
+    let sink = Arc::new(RecordingSink::default());
+    let h = start(
+        vec![scaled_to_zero_target("a", 30, ScaledToZero::Up)],
+        snapshot(vec![view("a", &[POD_A])]),
+        vec![sink.clone()],
+    );
+    sleep(secs(1)).await;
+
+    h.snapshot.send(snapshot(vec![view("a", &[])])).unwrap();
+    sleep(secs(50)).await;
+    assert_eq!(sink.for_service("ns/a").last(), Some(&Health::Down));
+    assert_eq!(
+        sink.last_reason("ns/a").as_deref(),
+        Some("no backend pods: service is not scaled to zero by KEDA")
+    );
+    assert_eq!(h.probe_count(), 0);
+}
+
+/// KEDA 空闲缩到 0 时正常；之后 KEDA 认为该有 Pod 却一直没有：报 Down 并带上 KEDA 一侧的原因。
+#[tokio::test(start_paused = true)]
+async fn keda_fault_while_at_zero_reports_down() {
+    let sink = Arc::new(RecordingSink::default());
+    let h = start(
+        vec![scaled_to_zero_target("a", 30, ScaledToZero::Up)],
+        snapshot(vec![view_keda_zero("a", None)]),
+        vec![sink.clone()],
+    );
+    sleep(secs(100)).await;
+    assert!(sink.for_service("ns/a").iter().all(|h| *h == Health::Up));
+
+    let why = "ScaledObject a is active but no pods exist";
+    h.snapshot
+        .send(snapshot(vec![view_keda_zero("a", Some(why))]))
+        .unwrap();
+    sleep(secs(50)).await;
+    assert_eq!(sink.for_service("ns/a").last(), Some(&Health::Down));
+    assert_eq!(
+        sink.last_reason("ns/a"),
+        Some(format!("no backend pods: {why}"))
+    );
+
+    // Pod 起来了
+    h.snapshot
+        .send(snapshot(vec![view("a", &[POD_A])]))
+        .unwrap();
+    sleep(secs(15)).await;
+    assert_eq!(sink.for_service("ns/a").last(), Some(&Health::Up));
 }
 
 #[tokio::test(start_paused = true)]

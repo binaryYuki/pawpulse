@@ -23,6 +23,7 @@ const services: Services['items'] = [
 const state = {
   targets: new Set(services.filter((s) => s.selected).map((s) => s.service)),
   sinks: ['betterstack'] as Sink[],
+  zeroDown: new Set<string>(),
   heartbeats: new Map<string, string>([
     ['default/web|betterstack', 'https://uptime.betterstack.com/api/v1/heartbeat/aB3dE5fGhJkLmN9pQrStUv'],
     ['default/api|betterstack', 'https://uptime.betterstack.com/api/v1/heartbeat/zY8xW7vUtSrQpOnMlKjIhG'],
@@ -44,6 +45,12 @@ function mask(url: string): string {
 
 const SINKS: Sink[] = ['betterstack', 'pulsetic'];
 
+/** 假升级：点了"升级版本" 8 秒后版本号变成 0.4.1。 */
+let upgradeStartedAt: number | null = null;
+function mockVersion(): string {
+  return upgradeStartedAt !== null && Date.now() - upgradeStartedAt > 8000 ? '0.4.1' : '0.4.0';
+}
+
 function overview(): Overview {
   const targets = [...state.targets].sort().map((svc) => {
     const s = services.find((x) => x.service === svc);
@@ -51,6 +58,10 @@ function overview(): Overview {
       service: svc,
       probe: s?.probe ?? null,
       down_after_secs: svc === 'default/redis' ? 30 : 60,
+      scaled_to_zero: state.zeroDown.has(svc) ? ('down' as const) : ('up' as const),
+      cluster_pods: s ? (svc === 'default/web' ? 0 : s.pods) : null,
+      keda: svc === 'default/web' ? 'web' : null,
+      zero_fault: null,
       sinks: state.sinks.map((sink) => ({ sink, configured: state.heartbeats.has(`${svc}|${sink}`) })),
       found: s ? true : false,
       ready: s ? (svc === 'default/api' ? 1 : s.pods) : null,
@@ -58,7 +69,7 @@ function overview(): Overview {
     };
   });
   return {
-    version: '0.3.0',
+    version: mockVersion(),
     cluster: 'k3s-demo',
     node_name: 'node-hz-01',
     kubeconfig: '/etc/rancher/k3s/k3s.yaml',
@@ -197,6 +208,14 @@ export function mockApi(): Plugin {
           state.sinks = b.sinks;
           return json(res, 200, { count: b.services.length });
         }
+        if (path === '/api/targets/scaled-to-zero' && method === 'PUT') {
+          const b = (await readBody(req)) as { service?: string; scaled_to_zero?: string };
+          if (!b.service || !state.targets.has(b.service)) return fail(res, 400, `\`${b.service}\` 不在已纳管的服务里，请先纳管它`);
+          if (b.scaled_to_zero === 'down') state.zeroDown.add(b.service);
+          else if (b.scaled_to_zero === 'up') state.zeroDown.delete(b.service);
+          else return fail(res, 400, '请求格式不正确');
+          return noContent(res);
+        }
         if (path === '/api/heartbeats' && method === 'PUT') {
           const b = (await readBody(req)) as { service?: string; sink?: Sink; url?: string | null };
           if (!b.service || !b.sink) return fail(res, 400, '请求格式不正确');
@@ -217,13 +236,29 @@ export function mockApi(): Plugin {
           else state.daemon = 'active';
           return noContent(res);
         }
+        if (path === '/api/upgrade' && method === 'GET') {
+          const current = mockVersion();
+          const running = upgradeStartedAt !== null && current === '0.4.0';
+          return json(res, 200, {
+            current,
+            latest: 'v0.4.1',
+            available: current === '0.4.0' && !running,
+            state: running ? 'running' : 'idle',
+            error: null,
+          });
+        }
+        if (path === '/api/upgrade' && method === 'POST') {
+          upgradeStartedAt = Date.now();
+          res.statusCode = 202;
+          return res.end();
+        }
         if (path === '/api/tunnel/off' && method === 'POST') {
           state.tunnelOn = false;
           return noContent(res);
         }
         if (path === '/api/logs') {
           const u = url.searchParams.get('unit');
-          if (u !== 'daemon' && u !== 'tunnel' && u !== 'panel') return fail(res, 400, 'unit 无效');
+          if (u !== 'daemon' && u !== 'tunnel' && u !== 'panel' && u !== 'upgrade') return fail(res, 400, 'unit 无效');
           return json(res, 200, logsPage(u, url.searchParams));
         }
         return fail(res, 404, '未知接口');

@@ -228,7 +228,7 @@ pub fn parse_systemctl_show(text: &str) -> DaemonStatus {
     }
 }
 
-pub(crate) fn has_systemd() -> bool {
+pub fn has_systemd() -> bool {
     cfg!(target_os = "linux") && Path::new("/run/systemd/system").exists()
 }
 

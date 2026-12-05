@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import type { DaemonAction, LogUnit } from '../api/types';
 import { UnitBadge } from '../components/Badge';
@@ -61,13 +61,15 @@ export function DaemonPage() {
         </section>
       )}
 
+      <UpgradeCard onShowLogs={() => setUnit('upgrade')} />
+
       <section aria-labelledby="h-logs">
         <div className="section-head">
           <h2 id="h-logs">实时日志</h2>
           <div className="seg" role="group" aria-label="日志来源">
-            {(['daemon', 'tunnel', 'panel'] as const).map((u) => (
+            {(['daemon', 'tunnel', 'panel', 'upgrade'] as const).map((u) => (
               <button key={u} type="button" className="seg-btn" aria-pressed={unit === u} onClick={() => setUnit(u)}>
-                {u === 'daemon' ? '守护进程' : u === 'tunnel' ? 'Tunnel' : '面板'}
+                {u === 'daemon' ? '守护进程' : u === 'tunnel' ? 'Tunnel' : u === 'panel' ? '面板' : '升级'}
               </button>
             ))}
           </div>
@@ -91,5 +93,88 @@ export function DaemonPage() {
         </p>
       </ConfirmDialog>
     </>
+  );
+}
+
+/**
+ * 版本升级。升级由服务端在面板之外执行：下载并校验最新发布的二进制，替换后重启守护进程和面板。
+ * 面板重启后需要重新登录；这里在升级期间每 3 秒查一次，版本号变了就提示成功。
+ */
+function UpgradeCard({ onShowLogs }: { onShowLogs: () => void }) {
+  const qc = useQueryClient();
+  const [confirm, setConfirm] = useState(false);
+  // 发起升级时的版本：之后看到不同的版本号就是升级完成了。
+  const [from, setFrom] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ['upgrade'],
+    queryFn: api.upgradeInfo,
+    refetchInterval: from !== null ? 3000 : false,
+    staleTime: 60_000,
+  });
+  const start = useMutation({
+    mutationFn: api.upgrade,
+    onSuccess: () => {
+      setFrom(q.data?.current ?? '');
+      pushToast('success', '已开始升级，完成后面板会自动重启');
+    },
+    onSettled: () => {
+      setConfirm(false);
+      void qc.invalidateQueries({ queryKey: ['upgrade'] });
+    },
+  });
+
+  const u = q.data;
+  const done = from !== null && u !== undefined && u.current !== from;
+  const failed = from !== null && u?.state === 'failed';
+  useEffect(() => {
+    if (done) {
+      pushToast('success', `已升级到 v${u.current}`);
+      setFrom(null);
+      void qc.invalidateQueries({ queryKey: ['overview'] });
+    } else if (failed) {
+      setFrom(null);
+    }
+  }, [done, failed, u, qc]);
+
+  const running = from !== null || u?.state === 'running';
+  return (
+    <section className="card" aria-labelledby="h-upgrade">
+      <h2 id="h-upgrade">版本</h2>
+      <dl className="kvs">
+        <KV k="当前"><span className="mono">{u ? `v${u.current}` : '…'}</span></KV>
+        <KV k="最新发布">
+          {u?.latest ? <span className="mono">{u.latest}</span> : <span className="dim">{q.isPending ? '查询中…' : '—'}</span>}
+        </KV>
+      </dl>
+      {u?.error && <p className="small warn"><span aria-hidden="true">! </span>{u.error}</p>}
+      {u?.state === 'failed' && !running && (
+        <p className="small err">
+          <span aria-hidden="true">✗ </span>上一次升级失败，版本没有变化。
+          <button type="button" className="btn btn-sm" onClick={onShowLogs}>查看升级日志</button>
+        </p>
+      )}
+      {u && !u.error && !u.available && !running && u.latest && <p className="small muted">已经是最新版本。</p>}
+      <div className="btn-row">
+        <button type="button" className="btn btn-primary" disabled={!u?.available || running || start.isPending} onClick={() => setConfirm(true)}>
+          {running ? '升级中…' : '升级版本'}
+        </button>
+        <button type="button" className="btn" disabled={q.isFetching || running} onClick={() => void q.refetch()}>
+          检查更新
+        </button>
+      </div>
+      <ConfirmDialog
+        open={confirm}
+        title="升级版本"
+        confirmText="升级"
+        busy={start.isPending}
+        onConfirm={() => start.mutate()}
+        onCancel={() => setConfirm(false)}
+      >
+        <p>
+          将下载{u?.latest ? ` ${u.latest} ` : '最新版本'}并校验 SHA-256，替换当前的 v{u?.current}，然后重启守护进程和面板。
+          重启期间心跳会短暂中断，面板需要重新登录。确定升级吗？
+        </p>
+      </ConfirmDialog>
+    </section>
   );
 }
