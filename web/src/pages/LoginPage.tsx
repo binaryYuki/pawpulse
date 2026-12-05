@@ -3,6 +3,8 @@ import { useMutation } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../api/client';
 import { Logo } from '../components/Logo';
+import { LangSwitch } from '../components/LangSwitch';
+import { t } from '../i18n';
 import { markSessionOk } from '../router';
 
 export function LoginPage() {
@@ -40,13 +42,14 @@ export function LoginPage() {
   return (
     <main className="login">
       <div className="login-card">
+        <div className="login-lang"><LangSwitch /></div>
         <Logo />
-        <h1>登录管理面板</h1>
+        <h1>{t('Sign in to the panel', '登录管理面板')}</h1>
         {login.isPending ? (
-          <p className="loading" role="status"><span className="spinner" aria-hidden="true" />正在登录…</p>
+          <p className="loading" role="status"><span className="spinner" aria-hidden="true" />{t('Signing in…', '正在登录…')}</p>
         ) : (
           <form onSubmit={submit}>
-            <label htmlFor="token">一次性登录 token</label>
+            <label htmlFor="token">{t('One-time sign-in token', '一次性登录 token')}</label>
             <input
               id="token"
               type="password"
@@ -55,15 +58,15 @@ export function LoginPage() {
               className="mono"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder="粘贴 token"
+              placeholder={t('Paste token', '粘贴 token')}
               autoFocus
             />
             {login.isError && <p className="err small" role="alert"><span aria-hidden="true">✗ </span>{login.error.message}</p>}
-            <button type="submit" className="btn btn-primary block" disabled={!token.trim()}>登录</button>
+            <button type="submit" className="btn btn-primary block" disabled={!token.trim()}>{t('Sign in', '登录')}</button>
           </form>
         )}
         <p className="hint small muted">
-          在服务器上运行 <code>sudo pawpulse tunnel token</code> 生成一次性登录链接；每个链接只能用一次，10 分钟内有效。
+          {t('Run ', '在服务器上运行 ')}<code>sudo pawpulse tunnel token</code>{t(' on the server to generate a one-time sign-in link. Each link works once and expires after 10 minutes.', ' 生成一次性登录链接；每个链接只能用一次，10 分钟内有效。')}
         </p>
       </div>
     </main>
