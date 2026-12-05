@@ -1,5 +1,6 @@
 //! 输出端：心跳（T06）、指标（T10）。
 
+use crate::{t, tf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,11 +60,11 @@ pub(crate) fn truncate_utf8(s: &str, max: usize) -> &str {
 /// 把 reqwest 错误归类成不含 URL 的描述。
 pub(crate) fn describe_reqwest_error(e: &reqwest::Error) -> &'static str {
     if e.is_timeout() {
-        "请求超时"
+        t!("request timed out", "请求超时")
     } else if e.is_connect() {
-        "连接失败"
+        t!("connection failed", "连接失败")
     } else {
-        "请求失败"
+        t!("request failed", "请求失败")
     }
 }
 
@@ -88,12 +89,20 @@ pub(crate) async fn send_with_retry(
                         sink,
                         service: service.to_owned(),
                         status: Some(st.as_u16()),
-                        message: format!("服务端拒绝请求，状态码 {}，不重试", st.as_u16()),
+                        message: tf!(
+                            "server rejected the request, status {}, not retrying",
+                            "服务端拒绝请求，状态码 {}，不重试",
+                            st.as_u16()
+                        ),
                     });
                 }
                 (
                     Some(st.as_u16()),
-                    format!("服务端错误，状态码 {}", st.as_u16()),
+                    tf!(
+                        "server error, status {}",
+                        "服务端错误，状态码 {}",
+                        st.as_u16()
+                    ),
                 )
             }
             Err(e) => (None, describe_reqwest_error(&e).to_owned()),
@@ -103,7 +112,10 @@ pub(crate) async fn send_with_retry(
                 sink,
                 service: service.to_owned(),
                 status,
-                message: format!("重试 {MAX_RETRIES} 次后放弃: {message}"),
+                message: tf!(
+                    "giving up after {MAX_RETRIES} retries: {message}",
+                    "重试 {MAX_RETRIES} 次后放弃: {message}"
+                ),
             });
         }
         tokio::time::sleep(retry_base * 2u32.pow(attempt)).await;

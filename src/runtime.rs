@@ -5,6 +5,7 @@
 //! - 每个探测 task 独立循环：探测 → 状态机 → 样本 / 上报请求；
 //! - 上报器单独一个 task，并发调用各 sink，互不阻塞，退出时最多等 5s。
 
+use crate::{t, tf};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::IsTerminal;
@@ -144,13 +145,13 @@ pub async fn run_with(deps: Deps) {
         tokio::select! {
             r = targets.changed(), if targets_open => {
                 if r.is_err() {
-                    warn!("targets 配置源已关闭，沿用最后一份配置");
+                    warn!("{}", t!("targets source closed, keeping the last config", "targets 配置源已关闭，沿用最后一份配置"));
                     targets_open = false;
                 }
             }
             r = snapshot.changed(), if snapshot_open => {
                 if r.is_err() {
-                    warn!("发现模块已关闭，沿用最后一份快照");
+                    warn!("{}", t!("discovery closed, keeping the last snapshot", "发现模块已关闭，沿用最后一份快照"));
                     snapshot_open = false;
                 }
             }
@@ -163,7 +164,14 @@ pub async fn run_with(deps: Deps) {
         }
     }
 
-    info!(targets = running.len(), "收到退出信号，停止探测");
+    info!(
+        targets = running.len(),
+        "{}",
+        t!(
+            "shutdown signal received, stopping probes",
+            "收到退出信号，停止探测"
+        )
+    );
     for (_, r) in running.drain() {
         r.handle.abort();
     }
@@ -173,7 +181,13 @@ pub async fn run_with(deps: Deps) {
         .await
         .is_err()
     {
-        warn!("上报器未在宽限期内结束");
+        warn!(
+            "{}",
+            t!(
+                "reporter did not finish within the grace period",
+                "上报器未在宽限期内结束"
+            )
+        );
     }
 }
 
@@ -229,7 +243,7 @@ fn reconcile(
     running.retain(|service, r| {
         let keep = desired.get(service).is_some_and(|t| **t == r.target);
         if !keep {
-            debug!(%service, "停止探测 task（target 被移除、被修改，或 Pod 都在别的节点上）");
+            debug!(%service, "{}", t!("stopping probe task (target removed or changed, or its Pods are all on other nodes)", "停止探测 task（target 被移除、被修改，或 Pod 都在别的节点上）"));
             r.handle.abort();
         }
         keep
@@ -240,9 +254,9 @@ fn reconcile(
             Some(r) if !r.handle.is_finished() => {}
             existing => {
                 if existing.is_some() {
-                    error!(%service, "探测 task 意外结束，重启");
+                    error!(%service, "{}", t!("probe task ended unexpectedly, restarting", "探测 task 意外结束，重启"));
                 } else {
-                    info!(%service, "启动探测 task");
+                    info!(%service, "{}", t!("starting probe task", "启动探测 task"));
                 }
                 let handle = tokio::spawn(target_loop(target.clone(), ctx.clone()));
                 running.insert(
@@ -271,20 +285,22 @@ fn log_no_pods(service: &crate::model::ServiceRef, target: &Target, no_pods: Opt
         Some(NoPods::Idle) => info!(
             %service,
             report = target.scaled_to_zero.as_str(),
-            "Service 被 KEDA 空闲缩到 0，按 scaled_to_zero 策略上报"
+            "{}", t!("Service is scaled to zero by KEDA, reporting per the scaled_to_zero policy", "Service 被 KEDA 空闲缩到 0，按 scaled_to_zero 策略上报")
         ),
         Some(NoPods::Unmanaged) => warn!(
             %service,
             down_after = %humantime::format_duration(target.down_after),
-            "Service 在全集群没有后端 Pod，且不由 KEDA 伸缩：按异常处理"
+            "{}", t!("Service has no backend Pods in the whole cluster and is not scaled by KEDA, treating as unhealthy", "Service 在全集群没有后端 Pod，且不由 KEDA 伸缩：按异常处理")
         ),
         Some(NoPods::Fault(why)) => warn!(
             %service,
             why,
             down_after = %humantime::format_duration(target.down_after),
-            "Service 没有后端 Pod，而 KEDA 的状态说明不该为零：按异常处理"
+            "{}", t!("Service has no backend Pods but KEDA says it should not be at zero, treating as unhealthy", "Service 没有后端 Pod，而 KEDA 的状态说明不该为零：按异常处理")
         ),
-        None => info!(%service, "Service 重新有了后端 Pod，恢复按就绪后端数判定"),
+        None => {
+            info!(%service, "{}", t!("Service has backend Pods again, resuming evaluation by ready backends", "Service 重新有了后端 Pod，恢复按就绪后端数判定"))
+        }
     }
 }
 
@@ -354,10 +370,10 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
                         error!(
                             %service,
                             down_after = %humantime::format_duration(target.down_after),
-                            "后端 Pod 没有配置 readinessProbe：Ready 不代表业务可用，将被判为 Down"
+                            "{}", t!("backend Pods have no readinessProbe: Ready does not mean the app works, will be reported Down", "后端 Pod 没有配置 readinessProbe：Ready 不代表业务可用，将被判为 Down")
                         );
                     } else {
-                        info!(%service, "后端 Pod 已配置 readinessProbe");
+                        info!(%service, "{}", t!("backend Pods now have a readinessProbe", "后端 Pod 已配置 readinessProbe"));
                     }
                     warned_probe_missing = probe_missing;
                 }
@@ -394,7 +410,7 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
                         }
                     }
                     if tx.try_send(samples).is_err() {
-                        debug!(%service, "样本通道已满或已关闭，丢弃本轮样本");
+                        debug!(%service, "{}", t!("sample channel full or closed, dropping this round of samples", "样本通道已满或已关闭，丢弃本轮样本"));
                     }
                 }
 
@@ -403,7 +419,7 @@ async fn target_loop(target: Target, ctx: TaskCtx) {
                         %service,
                         health = ?state.health,
                         reason = state.reason.as_deref().unwrap_or(""),
-                        "健康状态变化"
+                        "{}", t!("health state changed", "健康状态变化")
                     );
                     send_report(&ctx, &target, &state);
                     report_tick.reset();
@@ -424,7 +440,7 @@ fn send_report(ctx: &TaskCtx, target: &Target, state: &TargetState) {
         .try_send((target.clone(), state.clone()))
         .is_err()
     {
-        warn!(service = %target.service, "上报队列已满，丢弃本次上报");
+        warn!(service = %target.service, "{}", t!("report queue full, dropping this report", "上报队列已满，丢弃本次上报"));
     }
 }
 
@@ -515,21 +531,28 @@ async fn reporter_loop(mut rx: mpsc::Receiver<(Target, TargetState)>, sinks: Vec
                     let (sink, target, state) = (sink.clone(), target.clone(), state.clone());
                     inflight.spawn(async move {
                         if let Err(e) = sink.report_state(&target, &state).await {
-                            warn!(sink = sink.name(), service = %target.service, error = %e, "上报失败");
+                            warn!(sink = sink.name(), service = %target.service, error = %e, "{}", t!("report failed", "上报失败"));
                         }
                     });
                 }
             }
             Some(r) = inflight.join_next(), if !inflight.is_empty() => {
                 if let Err(e) = r && e.is_panic() {
-                    error!("sink 上报 task panic");
+                    error!("{}", t!("sink report task panicked", "sink 上报 task panic"));
                 }
             }
         }
     }
     let drain = async { while inflight.join_next().await.is_some() {} };
     if tokio::time::timeout(SHUTDOWN_GRACE, drain).await.is_err() {
-        warn!(remaining = inflight.len(), "宽限期结束，放弃在途上报");
+        warn!(
+            remaining = inflight.len(),
+            "{}",
+            t!(
+                "grace period over, abandoning in-flight reports",
+                "宽限期结束，放弃在途上报"
+            )
+        );
         inflight.shutdown().await;
     }
 }
@@ -544,7 +567,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         .clone()
         .filter(|n| !n.trim().is_empty())
         .or_else(crate::host::hostname)
-        .context("无法确定节点名：请用 --node-name 或环境变量 NODE_NAME 指定")?;
+        .context(t!(
+            "cannot determine the node name: pass --node-name or set NODE_NAME",
+            "无法确定节点名：请用 --node-name 或环境变量 NODE_NAME 指定"
+        ))?;
     info!(
         version = env!("CARGO_PKG_VERSION"),
         node = %node_name,
@@ -553,7 +579,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
             Some(p) => format!("file:{}", p.display()),
             None => format!("configmap:{}/{}", args.namespace, args.targets_configmap),
         },
-        "pawpulse 启动"
+        "{}", t!("pawpulse starting", "pawpulse 启动")
     );
 
     let client = crate::host::kube_client(None).await?;
@@ -588,7 +614,11 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         {
             error!(
                 waited_secs = FIRST_SYNC_WARN_AFTER.as_secs(),
-                "集群发现仍未完成首次同步：在此之前不会有任何探测和心跳，请检查 RBAC 与 apiserver 连通性"
+                "{}",
+                t!(
+                    "cluster discovery has not finished its first sync: no probes or heartbeats until it does, check RBAC and apiserver connectivity",
+                    "集群发现仍未完成首次同步：在此之前不会有任何探测和心跳，请检查 RBAC 与 apiserver 连通性"
+                )
             );
         }
     });
@@ -616,7 +646,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     .await;
 
     metrics_task.abort();
-    info!("pawpulse 退出");
+    info!("{}", t!("pawpulse exiting", "pawpulse 退出"));
     Ok(())
 }
 
@@ -633,7 +663,10 @@ fn init_logging(format: LogFormat) {
         LogFormat::Text => builder.try_init(),
     };
     if let Err(e) = result {
-        eprintln!("初始化日志失败: {e}");
+        eprintln!(
+            "{}",
+            tf!("failed to initialize logging: {e}", "初始化日志失败: {e}")
+        );
     }
 }
 
@@ -649,7 +682,7 @@ async fn wait_for_signal() {
                 }
             }
             Err(e) => {
-                warn!(error = %e, "无法监听 SIGTERM，仅监听 Ctrl-C");
+                warn!(error = %e, "{}", t!("cannot listen for SIGTERM, listening for Ctrl-C only", "无法监听 SIGTERM，仅监听 Ctrl-C"));
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
@@ -668,12 +701,13 @@ fn spawn_heartbeats_reload(path: PathBuf) -> watch::Receiver<Arc<Heartbeats>> {
             info!(
                 targets = hb.urls.len(),
                 metrics = hb.metrics.is_some(),
-                "已加载心跳文件"
+                "{}",
+                t!("heartbeats file loaded", "已加载心跳文件")
             );
             hb
         }
         Err(e) => {
-            warn!(error = %e, "心跳文件不可用，暂不上报心跳");
+            warn!(error = %e, "{}", t!("heartbeats file unavailable, not sending heartbeats for now", "心跳文件不可用，暂不上报心跳"));
             Heartbeats::default()
         }
     };
@@ -691,14 +725,20 @@ fn spawn_heartbeats_reload(path: PathBuf) -> watch::Receiver<Arc<Heartbeats>> {
             }
             match crate::config::load_heartbeats(&path) {
                 Ok(hb) => {
-                    info!(targets = hb.urls.len(), "心跳文件已重载");
+                    info!(
+                        targets = hb.urls.len(),
+                        "{}",
+                        t!("heartbeats file reloaded", "心跳文件已重载")
+                    );
                     mtime = now;
                     if tx.send(Arc::new(hb)).is_err() {
                         break;
                     }
                 }
                 // 不更新 mtime：下一轮继续重试，直到文件有效。
-                Err(e) => error!(error = %e, "心跳文件重载失败，保留旧配置"),
+                Err(e) => {
+                    error!(error = %e, "{}", t!("heartbeats file reload failed, keeping the old config", "心跳文件重载失败，保留旧配置"))
+                }
             }
         }
     });
@@ -723,20 +763,20 @@ async fn metrics_loop(
             batch = rx.recv() => {
                 let Some(batch) = batch else { break };
                 if let Err(e) = metrics.push_samples(&batch).await {
-                    warn!(error = %e, "指标入队失败");
+                    warn!(error = %e, "{}", t!("failed to queue metrics", "指标入队失败"));
                 }
             }
             _ = tick.tick() => {
                 let node = crate::collect::node::sample_node(&base_tags);
                 if let Err(e) = metrics.push_samples(&node).await {
-                    warn!(error = %e, "节点指标入队失败");
+                    warn!(error = %e, "{}", t!("failed to queue node metrics", "节点指标入队失败"));
                 }
                 if let Err(e) = metrics.flush().await {
-                    warn!(error = %e, "指标推送失败");
+                    warn!(error = %e, "{}", t!("failed to push metrics", "指标推送失败"));
                 }
                 let dropped = metrics.dropped();
                 if dropped != last_dropped {
-                    warn!(dropped_total = dropped, "有指标样本被丢弃");
+                    warn!(dropped_total = dropped, "{}", t!("metric samples were dropped", "有指标样本被丢弃"));
                     last_dropped = dropped;
                 }
             }

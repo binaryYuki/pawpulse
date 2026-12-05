@@ -6,6 +6,7 @@
 //! - 用掉即删。删除成功的那一个请求才算登录成功，所以并发提交同一个 token 也只有一个能进。
 //! - 会话只存在面板进程的内存里：面板重启（或关闭 tunnel）后全部失效。
 
+use crate::{t, tf};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -34,9 +35,12 @@ fn sha256_hex(text: &str) -> String {
 /// 256 位随机数的十六进制。
 pub fn random_token() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
-    SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("系统随机数不可用"))?;
+    SystemRandom::new().fill(&mut bytes).map_err(|_| {
+        anyhow::anyhow!(t!(
+            "system random number generator unavailable",
+            "系统随机数不可用"
+        ))
+    })?;
     Ok(hex(&bytes))
 }
 
@@ -85,7 +89,7 @@ pub fn consume_login_token(path: &Path, presented: &str, now: u64) -> bool {
 pub fn revoke_login_token(path: &Path) -> anyhow::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("删除 {} 失败", path.display()))
+            Err(e).with_context(|| tf!("failed to delete {}", "删除 {} 失败", path.display()))
         }
         _ => Ok(()),
     }
