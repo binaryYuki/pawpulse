@@ -1,0 +1,48 @@
+# 可选：让面板的「仪表盘 → 整个集群」能看到节点、工作负载和事件。
+#
+# 什么时候需要：面板用的是 deploy/host/rbac.yaml 那份只读身份。它默认只能看 Service、Pod 和
+# EndpointSlice（守护进程只需要这些），集群视图里其余的部分会显示"没有权限"。
+# 用管理员 kubeconfig（例如 k3s server 节点的 /etc/rancher/k3s/k3s.yaml）时不需要这份清单。
+#
+#   kubectl apply -f deploy/host/rbac-cluster-view.yaml
+#
+# 给的全是只读的 list，不含 secrets、configmaps，也不含通配符。守护进程不用这些权限；
+# 不想给就不要 apply，面板的其它功能不受影响。撤销：kubectl delete -f 这个文件。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pawpulse-cluster-view
+  labels:
+    app.kubernetes.io/name: pawpulse
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "namespaces", "events"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["list"]
+  # 节点的实际 CPU / 内存用量，来自 metrics-server。没装时这条不起作用，页面只显示申请量。
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pawpulse-cluster-view
+  labels:
+    app.kubernetes.io/name: pawpulse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pawpulse-cluster-view
+subjects:
+  - kind: ServiceAccount
+    name: pawpulse-host
+    namespace: pawpulse

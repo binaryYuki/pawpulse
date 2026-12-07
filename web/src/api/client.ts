@@ -1,6 +1,8 @@
 import type {
   CheckReport,
+  ClusterOverview,
   DaemonAction,
+  Dashboard,
   Heartbeats,
   LogUnit,
   LogsPage,
@@ -77,6 +79,8 @@ export const api = {
   logout: () => request<void>('/api/logout', { method: 'POST', skip401: true }),
   session: () => request<void>('/api/session', { skip401: true }),
   overview: () => request<Overview>('/api/overview'),
+  dashboard: () => request<Dashboard>('/api/dashboard'),
+  cluster: () => request<ClusterOverview>('/api/cluster'),
   services: () => request<Services>('/api/services'),
   saveTargets: (body: SaveTargetsBody) =>
     request<{ count: number }>('/api/targets', { method: 'PUT', body }),

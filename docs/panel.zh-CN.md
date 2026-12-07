@@ -79,11 +79,15 @@ ssh -L 7781:127.0.0.1:7781 <服务器>   # 在自己电脑上执行，然后打�
 | 页面 | 对应的命令 |
 |---|---|
 | 总览 | `pawpulse` 首页 |
+| 仪表盘 · 纳管服务 | 没有对应命令：纳管服务的状态占比、本节点负载、服务拓扑（Service → 工作负载 → Pod → 心跳去向）、最近一小时的状态时间线、需要关注的服务 |
+| 仪表盘 · 整个集群 | 没有对应命令：整个集群的概况，不管是否纳管——节点、全部 Pod（按节点分布）、Deployment / StatefulSet / DaemonSet / Job、资源用量、告警事件、不健康的工作负载 |
 | 选择服务 | `pawpulse discover` |
 | 心跳 URL | 编辑 `heartbeats.yaml` |
 | 体检 | `pawpulse check` |
 | 守护进程 | `pawpulse service start / stop / restart / logs`，以及「升级版本」＝`pawpulse upgrade` |
 | Tunnel | `pawpulse tunnel status / off` |
+
+「整个集群」要比守护进程多一些只读权限。用 `deploy/host/rbac.yaml` 那份只读身份时，它默认只能看 Service 和 Pod，节点、工作负载、事件这些部分会留空并提示没有权限；要补上就执行 `kubectl apply -f deploy/host/rbac-cluster-view.yaml`（全是只读的 list，不含 secrets）。用管理员 kubeconfig 时不需要。节点的实际 CPU / 内存用量来自 metrics-server，没装时只显示 Pod 的申请量。数据是打开页面时才去取的，结果缓存 10 秒。
 
 有意不放进面板的：安装、卸载（`service install` / `uninstall`）和改 `pawpulse.env`。这些要么需要重装单元，要么是破坏性的，只留在命令行。
 

@@ -79,11 +79,15 @@ ssh -L 7781:127.0.0.1:7781 <server>   # on your own machine, then open the link
 | Page | Command it mirrors |
 |---|---|
 | Overview | the `pawpulse` home screen |
+| Dashboard · Monitored Services | no CLI equivalent: status breakdown of monitored Services, load of this node, a service map (Service → workload → Pods → heartbeat sinks), a status timeline of the last hour, and the Services that need attention |
+| Dashboard · Whole cluster | no CLI equivalent: the whole cluster whether or not it is monitored — nodes, every Pod (laid out by node), Deployments / StatefulSets / DaemonSets / Jobs, resource utilization, warning events and unhealthy workloads |
 | Services | `pawpulse discover` |
 | Heartbeat URLs | editing `heartbeats.yaml` |
 | Preflight | `pawpulse check` |
 | Daemon | `pawpulse service start / stop / restart / logs`, plus "升级版本" (upgrade), which is `pawpulse upgrade` |
 | Tunnel | `pawpulse tunnel status / off` |
+
+The whole-cluster view needs a little more read access than the daemon. With the read-only identity from `deploy/host/rbac.yaml` the panel can only see Services and Pods by default, so nodes, workloads and events are left blank with a note about the missing permission; to grant it, run `kubectl apply -f deploy/host/rbac-cluster-view.yaml` (read-only `list` only, no secrets). An admin kubeconfig needs nothing extra. Actual CPU and memory usage of nodes comes from metrics-server; without it only what Pods request is shown. The data is fetched when the page is open and cached for 10 seconds.
 
 Left out on purpose: installing, uninstalling (`service install` / `uninstall`) and editing `pawpulse.env`. They either rewrite the unit or are destructive, so they stay on the command line.
 

@@ -6,11 +6,13 @@
 
 pub mod api;
 pub mod auth;
+pub mod cluster;
+pub mod dashboard;
 
 use crate::{t, tf};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -51,6 +53,8 @@ pub enum Cluster {
     Connecting,
     Failed(String),
     Ready {
+        /// 集群视图按需 list 时用。
+        client: kube::Client,
         /// 只含本节点的 Pod：和守护进程判定用的口径一致。
         local: watch::Receiver<Option<Snapshot>>,
         /// 全集群：选择服务时用。
@@ -64,6 +68,10 @@ pub struct AppState {
     pub sessions: auth::Sessions,
     pub throttle: auth::Throttle,
     pub cluster: RwLock<Cluster>,
+    /// 各 target 最近一小时的状态，给仪表盘的时间线用。只在内存里。
+    pub history: Mutex<dashboard::History>,
+    /// 集群视图最近一次取回的结果。
+    pub cluster_cache: cluster::Cache,
 }
 
 impl AppState {
@@ -74,6 +82,8 @@ impl AppState {
             sessions: auth::Sessions::default(),
             throttle: auth::Throttle::default(),
             cluster: RwLock::new(Cluster::Connecting),
+            history: Mutex::default(),
+            cluster_cache: cluster::Cache::default(),
         }
     }
 
@@ -102,8 +112,8 @@ async fn connect_cluster(state: Arc<AppState>) {
         let error = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(client)) => {
                 let local = crate::discovery::spawn_discovery(client.clone(), settings.node_name);
-                let all = crate::discovery::spawn_discovery(client, None);
-                state.set_cluster(Cluster::Ready { local, all });
+                let all = crate::discovery::spawn_discovery(client.clone(), None);
+                state.set_cluster(Cluster::Ready { client, local, all });
                 return;
             }
             Ok(Err(e)) => format!("{e:#}")
@@ -251,6 +261,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/logout", post(api::logout))
         .route("/api/session", get(api::session))
         .route("/api/overview", get(api::overview))
+        .route("/api/dashboard", get(dashboard::dashboard))
+        .route("/api/cluster", get(cluster::overview))
         .route("/api/services", get(api::services))
         .route("/api/targets", put(api::put_targets))
         .route("/api/targets/scaled-to-zero", put(api::put_scaled_to_zero))
@@ -306,6 +318,7 @@ pub async fn run(args: PanelArgs) -> anyhow::Result<()> {
 
     let state = Arc::new(AppState::new(args.env_file, args.login_file));
     tokio::spawn(connect_cluster(state.clone()));
+    tokio::spawn(dashboard::sample_loop(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await

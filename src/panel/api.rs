@@ -73,10 +73,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(super) type ApiResult<T> = Result<T, ApiError>;
 
 /// 在阻塞线程池里执行（systemctl、journalctl 这类）。
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> ApiResult<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> ApiResult<T> {
     tokio::task::spawn_blocking(f).await.map_err(|_| {
         ApiError::internal(t!("background task ended unexpectedly", "后台任务异常结束"))
     })
@@ -204,7 +206,7 @@ pub struct ClusterView {
 }
 
 /// 集群连接状态，以及（同步完成时）某一份快照。
-fn cluster_view(
+pub(super) fn cluster_view(
     cluster: &Cluster,
     pick: impl Fn(&Cluster) -> Option<Snapshot>,
 ) -> (ClusterView, Option<Snapshot>) {
@@ -220,14 +222,14 @@ fn cluster_view(
     }
 }
 
-fn local_snapshot(cluster: &Cluster) -> Option<Snapshot> {
+pub(super) fn local_snapshot(cluster: &Cluster) -> Option<Snapshot> {
     match cluster {
         Cluster::Ready { local, .. } => local.borrow().clone(),
         _ => None,
     }
 }
 
-fn full_snapshot(cluster: &Cluster) -> Option<Snapshot> {
+pub(super) fn full_snapshot(cluster: &Cluster) -> Option<Snapshot> {
     match cluster {
         Cluster::Ready { all, .. } => all.borrow().clone(),
         _ => None,
@@ -241,7 +243,7 @@ fn configmap_mode() -> &'static str {
     )
 }
 
-fn load_targets(settings: &Settings) -> Result<Vec<Target>, String> {
+pub(super) fn load_targets(settings: &Settings) -> Result<Vec<Target>, String> {
     match &settings.targets_file {
         Some(path) => load_targets_file(path).map_err(|e| e.to_string()),
         None => Err(configmap_mode().into()),
@@ -249,7 +251,7 @@ fn load_targets(settings: &Settings) -> Result<Vec<Target>, String> {
 }
 
 /// 文件不存在算空配置：首次使用时还没有人写过它。
-fn absent_as_default<T: Default>(result: Result<T, ConfigError>) -> Result<T, String> {
+pub(super) fn absent_as_default<T: Default>(result: Result<T, ConfigError>) -> Result<T, String> {
     match result {
         Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Ok(T::default())
