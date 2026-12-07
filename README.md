@@ -1,6 +1,6 @@
 # PawPulse
 
-<img width="1419" height="360" alt="截屏2026-12-07 17 11 54" src="https://github.com/user-attachments/assets/257fc6fe-5ce3-4e4d-8eb4-2dd8335600a7" />
+<img alt="截屏2026-12-07 17 11 54" src="https://github.com/user-attachments/assets/257fc6fe-5ce3-4e4d-8eb4-2dd8335600a7" />
 
 
 
