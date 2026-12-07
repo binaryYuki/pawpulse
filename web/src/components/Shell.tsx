@@ -1,16 +1,18 @@
 import { useEffect, useRef } from 'react';
 import { Link, Outlet, useRouterState } from '@tanstack/react-router';
 import { useMutation } from '@tanstack/react-query';
-import { Cloud, HeartPulse, LayoutDashboard, ListChecks, LogOut, Server, Stethoscope } from 'lucide-react';
+import { Activity, Cloud, HeartPulse, LayoutDashboard, ListChecks, LogOut, Server, Stethoscope } from 'lucide-react';
 import { api } from '../api/client';
 import { resetToLogin } from '../router';
 import { Logo } from './Logo';
 import { LangSwitch } from './LangSwitch';
 import { Button } from './ui/button';
 import { t } from '../i18n';
+import { cn } from '../lib/cn';
 
 const navItems = () => [
   { to: '/', label: t('Overview', '总览'), Icon: LayoutDashboard },
+  { to: '/dashboard', label: t('Dashboard', '仪表盘'), Icon: Activity },
   { to: '/services', label: t('Services', '选择服务'), Icon: ListChecks },
   { to: '/heartbeats', label: t('Heartbeat URLs', '心跳 URL'), Icon: HeartPulse },
   { to: '/check', label: t('Preflight', '体检'), Icon: Stethoscope },
@@ -95,7 +97,8 @@ export function Shell() {
             ))}
           </nav>
         </header>
-        <main className="mx-auto flex max-w-[1080px] flex-col gap-4 px-3 pt-4 pb-10 sm:px-6 sm:pt-6 lg:px-8 lg:pt-8" id="main">
+        {/* 仪表盘是多栏布局，给它更宽的版心；其余页面是表单和表格，窄一些更好读。 */}
+        <main className={cn('mx-auto flex flex-col gap-4 px-3 pt-4 pb-10 sm:px-6 sm:pt-6 lg:px-8 lg:pt-8', pathname.startsWith('/dashboard') ? 'max-w-[1480px]' : 'max-w-[1080px]')} id="main">
           <Outlet />
         </main>
       </div>

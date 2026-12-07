@@ -795,3 +795,282 @@ fn committed_frontend_bundle_is_present() {
     assert!(index.contains("/assets/app.js"));
     assert!(index.contains("/assets/app.css"));
 }
+
+// ---------------------------------------------------------------------------
+// 仪表盘
+// ---------------------------------------------------------------------------
+
+mod dashboard {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use pawpulse::collect::node::NodeInputs;
+    use pawpulse::model::{
+        KedaScale, PodView, ScaledToZero, ServiceRef, ServiceView, SinkKind, Snapshot, Target,
+        Workload,
+    };
+    use pawpulse::panel::dashboard::{
+        HISTORY_WINDOW, History, SAMPLE_INTERVAL, Status, aggregate, classify, node_view,
+    };
+
+    fn pod(name: &str, ready: bool) -> PodView {
+        PodView {
+            name: name.into(),
+            ip: None,
+            ready,
+            restarts: 0,
+            oom_killed: false,
+        }
+    }
+
+    fn view(service: &str, pods: Vec<PodView>, total: usize) -> ServiceView {
+        ServiceView {
+            service: service.parse().unwrap(),
+            cluster_ip: None,
+            ports: vec![],
+            local_pods: pods,
+            total_pods: total,
+            workload: Some(Workload {
+                kind: "Deployment".into(),
+                name: service.split('/').nth(1).unwrap().into(),
+            }),
+            suggested_http: None,
+            has_readiness_probe: total > 0,
+            keda: None,
+        }
+    }
+
+    fn snapshot(views: Vec<ServiceView>) -> Snapshot {
+        Arc::new(
+            views
+                .into_iter()
+                .map(|v| (v.service.clone(), v))
+                .collect::<HashMap<ServiceRef, ServiceView>>(),
+        )
+    }
+
+    fn target(service: &str) -> Target {
+        Target {
+            service: service.parse().unwrap(),
+            probe: None,
+            down_after: Duration::from_secs(90),
+            scaled_to_zero: ScaledToZero::Up,
+            sinks: vec![SinkKind::Betterstack],
+        }
+    }
+
+    /// 全集群快照和本节点快照：`a/up` 两个都就绪；`a/half` 本节点一好一坏；`a/zero` 本节点全坏；
+    /// `a/away` 的 Pod 都在别的节点；`a/idle` 被 KEDA 缩到 0；`a/empty` 没有 Pod 也没人管；
+    /// `b/other` 没纳管、全坏。
+    fn fixtures() -> (Snapshot, Snapshot) {
+        let mut idle = view("a/idle", vec![], 0);
+        idle.keda = Some(KedaScale {
+            scaled_object: "idle".into(),
+            zero_fault: None,
+        });
+        let all = snapshot(vec![
+            view("a/up", vec![pod("up-1", true), pod("up-2", true)], 2),
+            view("a/half", vec![pod("half-1", true), pod("half-2", false)], 2),
+            view("a/zero", vec![pod("zero-1", false)], 1),
+            view("a/away", vec![pod("away-1", true)], 1),
+            idle.clone(),
+            view("a/empty", vec![], 0),
+            view("b/other", vec![pod("other-1", false)], 1),
+        ]);
+        let local = snapshot(vec![
+            view("a/up", vec![pod("up-1", true)], 2),
+            view("a/half", vec![pod("half-1", true), pod("half-2", false)], 2),
+            view("a/zero", vec![pod("zero-1", false)], 1),
+            view("a/away", vec![], 1),
+            idle,
+            view("a/empty", vec![], 0),
+            view("b/other", vec![], 1),
+        ]);
+        (all, local)
+    }
+
+    #[test]
+    fn classify_follows_the_daemon_rules() {
+        let (all, local) = fixtures();
+        let status = |name: &str| classify(&target(name), Some(&all), Some(&local)).0;
+        assert_eq!(status("a/up"), Status::Up);
+        assert_eq!(status("a/half"), Status::Degraded);
+        assert_eq!(status("a/zero"), Status::Down);
+        assert_eq!(status("a/away"), Status::Elsewhere);
+        assert_eq!(status("a/idle"), Status::Idle);
+        assert_eq!(status("a/empty"), Status::Down);
+        assert_eq!(status("a/missing"), Status::Down);
+
+        // 缩到 0 且策略是上报异常：算异常。
+        let mut strict = target("a/idle");
+        strict.scaled_to_zero = ScaledToZero::Down;
+        assert_eq!(classify(&strict, Some(&all), Some(&local)).0, Status::Down);
+        // 没同步完：不猜。
+        assert_eq!(
+            classify(&target("a/up"), None, Some(&local)).0,
+            Status::Unknown
+        );
+        assert_eq!(
+            classify(&target("a/up"), Some(&all), None).0,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn aggregate_counts_cluster_and_lists_what_needs_attention() {
+        let (all, local) = fixtures();
+        let targets = ["a/up", "a/half", "a/zero", "a/idle"].map(target);
+        let agg = aggregate(&targets, Some(&all), Some(&local), None);
+
+        let totals = agg.totals.as_ref().unwrap();
+        assert_eq!((totals.namespaces, totals.services), (2, 7));
+        assert_eq!((totals.pods, totals.pods_ready), (7, 4));
+        assert_eq!(totals.workloads["Deployment"], 7);
+        assert_eq!(totals.keda, 1);
+
+        let up = &agg.targets[0];
+        assert_eq!(
+            (up.ready, up.pods, up.cluster_ready, up.cluster_pods),
+            (1, 1, 2, 2)
+        );
+        // 本节点的 Pod 排前面并打上标记。
+        assert_eq!(
+            up.pod_list
+                .iter()
+                .map(|p| (p.name.as_str(), p.local))
+                .collect::<Vec<_>>(),
+            [("up-1", true), ("up-2", false)]
+        );
+        assert!(!up.sinks[0].configured, "没有心跳文件时都算未配置");
+
+        // 已纳管的在前、严重的在前；没纳管的只在有 Pod 没就绪时出现；正常和空闲的不出现。
+        let listed: Vec<_> = agg
+            .issues
+            .iter()
+            .map(|i| (i.service.as_str(), i.severity, i.monitored))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a/zero", "bad", true),
+                ("a/half", "warn", true),
+                ("b/other", "bad", false)
+            ]
+        );
+        assert_eq!(agg.issues_total, 3);
+
+        // 集群没同步：没有总数，也不编造问题。
+        let blank = aggregate(&targets, None, None, None);
+        assert!(blank.totals.is_none() && blank.issues.is_empty());
+        assert!(blank.targets.iter().all(|t| t.status == Status::Unknown));
+    }
+
+    #[test]
+    fn history_merges_runs_expires_old_segments_and_forgets_removed_targets() {
+        let step = SAMPLE_INTERVAL.as_secs();
+        let mut history = History::default();
+        let at = |s: Status| vec![("a/up".to_owned(), s), ("a/gone".to_owned(), Status::Up)];
+        history.record(1000, &at(Status::Up));
+        history.record(1000 + step, &at(Status::Up));
+        history.record(1000 + 2 * step, &at(Status::Down));
+        let view = history.view(1000 + 2 * step);
+        let up = view.series.iter().find(|s| s.service == "a/up").unwrap();
+        assert_eq!(
+            up.segments
+                .iter()
+                .map(|s| (s.from, s.to, s.status))
+                .collect::<Vec<_>>(),
+            [
+                (1000, 1000 + step, Status::Up),
+                (1000 + 2 * step, 1000 + 2 * step, Status::Down)
+            ]
+        );
+
+        // 采样中断很久：另起一段，中间留空。
+        let later = 1000 + 20 * step;
+        history.record(later, &[("a/up".to_owned(), Status::Down)]);
+        let view = history.view(later);
+        assert_eq!(view.series.len(), 1, "取消纳管的服务连同历史一起丢掉");
+        assert_eq!(view.series[0].segments.len(), 3);
+
+        // 超出窗口的段被清掉。
+        let far = later + HISTORY_WINDOW.as_secs() + 1;
+        history.record(far, &[("a/up".to_owned(), Status::Up)]);
+        let view = history.view(far);
+        assert_eq!(view.series[0].segments.len(), 1);
+        assert_eq!(
+            (view.now, view.window_secs),
+            (far, HISTORY_WINDOW.as_secs())
+        );
+
+        // 时钟往回拨：落在"未来"的旧段整条丢掉，从这一刻重新记。
+        history.record(far - 600, &[("a/up".to_owned(), Status::Up)]);
+        let segments = &history.view(far - 600).series[0].segments;
+        assert_eq!((segments.len(), segments[0].from), (1, far - 600));
+    }
+
+    #[test]
+    fn node_view_reads_what_is_there_and_leaves_the_rest_empty() {
+        let inputs = NodeInputs {
+            loadavg: Some("1.50 0.75 0.25 2/345 6789\n".into()),
+            meminfo: Some("MemTotal: 8000000 kB\nMemAvailable: 2000000 kB\n".into()),
+            pressure_cpu: Some("some avg10=12.50 avg60=1.00 avg300=0.10 total=1\n".into()),
+            ..NodeInputs::default()
+        };
+        let node = node_view(&inputs, Some(4));
+        assert_eq!(node.load, Some([1.5, 0.75, 0.25]));
+        assert_eq!(node.mem_total, Some(8_000_000 * 1024));
+        assert_eq!(node.mem_available, Some(2_000_000 * 1024));
+        assert_eq!(node.pressure.cpu, Some(12.5));
+        assert_eq!(node.pressure.io, None);
+        // 非 Linux：什么都读不到，页面按"不可用"显示。
+        let empty = node_view(&NodeInputs::default(), None);
+        assert!(empty.load.is_none() && empty.mem_total.is_none());
+    }
+}
+
+#[tokio::test]
+async fn dashboard_endpoint_needs_a_session_and_reports_unsynced_cluster() {
+    let panel = Panel::start("dashboard").await;
+    let url = format!("{}/api/dashboard", panel.base);
+    assert_eq!(panel.client.get(&url).send().await.unwrap().status(), 401);
+
+    let cookie = panel.login().await;
+    let response = panel
+        .client
+        .get(&url)
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["cluster"], "test");
+    assert_eq!(body["node_name"], "node-1");
+    assert!(body["totals"].is_null(), "集群没连上时没有总数");
+    assert_eq!(body["targets"][0]["service"], "blog/api");
+    assert_eq!(body["targets"][0]["status"], "unknown");
+    assert_eq!(body["targets"][0]["sinks"][0]["sink"], "betterstack");
+    assert_eq!(body["timeline"]["window_secs"], 3600);
+    assert!(body["node"]["pressure"].is_object());
+}
+
+#[tokio::test]
+async fn cluster_endpoint_needs_a_session_and_says_when_the_cluster_is_unreachable() {
+    let panel = Panel::start("cluster").await;
+    let url = format!("{}/api/cluster", panel.base);
+    assert_eq!(panel.client.get(&url).send().await.unwrap().status(), 401);
+    let cookie = panel.login().await;
+    let response = panel
+        .client
+        .get(&url)
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    // 测试里没有连集群的任务：一直是"连接中"。
+    assert_eq!(response.status(), 503);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert!(body["error"].as_str().unwrap().contains("集群"));
+}

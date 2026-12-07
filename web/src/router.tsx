@@ -10,6 +10,8 @@ import { RootLayout } from './components/RootLayout';
 import { Shell } from './components/Shell';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { ClusterPage } from './pages/ClusterPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { HeartbeatsPage } from './pages/HeartbeatsPage';
 import { CheckPage } from './pages/CheckPage';
@@ -49,6 +51,8 @@ const routeTree = rootRoute.addChildren([
   loginRoute,
   appRoute.addChildren([
     page('/', OverviewPage),
+    page('/dashboard', DashboardPage),
+    page('/dashboard/cluster', ClusterPage),
     page('/services', ServicesPage),
     page('/heartbeats', HeartbeatsPage),
     page('/check', CheckPage),
