@@ -17,7 +17,7 @@ use crate::cli::style;
 use crate::config::{load_heartbeats, load_targets_file, parse_targets};
 use crate::discovery::keda;
 use crate::host::{self, HostEnv, Settings};
-use crate::model::{Heartbeats, ServiceRef, Target};
+use crate::model::{Heartbeats, ServiceRef, SinkKind, Target};
 use crate::{t, tf};
 
 const CLUSTER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -117,6 +117,16 @@ pub fn check_config(
                 ));
             }
         }
+    }
+    // 没有 token，gatus sink 的每次推送都会失败：同样算失败。
+    if hb.gatus().is_none() && targets.iter().any(|t| t.sinks.contains(&SinkKind::Gatus)) {
+        items.push(Item::new(
+            Level::Fail,
+            t!(
+                "targets use the gatus sink, but the heartbeats file has no gatus.token",
+                "有 target 用了 gatus sink，但心跳文件里没有 gatus.token"
+            ),
+        ));
     }
     let known: HashSet<&ServiceRef> = targets.iter().map(|t| &t.service).collect();
     let mut orphans: Vec<&ServiceRef> = hb.urls.keys().filter(|s| !known.contains(s)).collect();

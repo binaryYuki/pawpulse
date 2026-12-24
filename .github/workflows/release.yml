@@ -14,7 +14,7 @@ name: Release
 #   2. tag 必须等于 Cargo.toml 里的版本号（否则 `pawpulse --version` 会和发布页对不上）；
 #   3. 对该提交重新跑一遍完整 CI 且全部通过。
 #
-# 容器镜像是可选的：只有配置了仓库变量 IMAGE_REPOSITORY 才会构建，见文件末尾。
+# 同时构建容器镜像，默认推到本仓库的 GHCR（ghcr.io/<owner>/<repo>），用 GITHUB_TOKEN，见文件末尾。
 on:
   push:
     tags: ["v*"]
@@ -118,6 +118,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
+          # 只取二进制包：image job 的 build-push-action 会额外上传 *.dockerbuild 构建记录，
+          # 不加过滤会一并下载，它下载失败就会拖垮整个发布。
+          pattern: pawpulse-*
           path: dist
           merge-multiple: true
       - name: 生成校验和
@@ -147,14 +150,18 @@ jobs:
               --title "$GITHUB_REF_NAME" "${prerelease[@]}"
           fi
 
-  # 可选：DaemonSet 部署方式需要的多架构镜像。没有配置仓库变量 IMAGE_REPOSITORY 时整个 job 跳过。
-  # 需要：变量 IMAGE_REPOSITORY（如 registry.example.com/org/pawpulse，不含 tag）、REGISTRY_HOST，
-  #       密钥 REGISTRY_USERNAME / REGISTRY_PASSWORD。不推 latest。
+  # DaemonSet 部署方式需要的多架构镜像。不推 latest。
+  # 默认推到本仓库的 GHCR：ghcr.io/<owner>/<repo>（全小写），用 GITHUB_TOKEN 登录，不需要配置密钥。
+  # 第一次推送后包是私有的，要公开拉取，在包的设置里改成 Public。
+  # 配了仓库变量 IMAGE_REPOSITORY（如 registry.example.com/org/pawpulse，不含 tag）则改推那里，登录用 REGISTRY_HOST 和
+  # REGISTRY_USERNAME / REGISTRY_PASSWORD 两个密钥。
   image:
-    name: 容器镜像（可选）
-    if: vars.IMAGE_REPOSITORY != ''
+    name: 容器镜像
     needs: [gate, ci]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -162,7 +169,27 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - uses: docker/login-action@v3
+      - id: target
+        shell: bash
+        env:
+          CUSTOM: ${{ vars.IMAGE_REPOSITORY }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -n "$CUSTOM" ]; then
+            echo "image=$CUSTOM" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=ghcr.io/${REPO,,}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: vars.IMAGE_REPOSITORY == ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - if: vars.IMAGE_REPOSITORY != ''
+        uses: docker/login-action@v3
         with:
           registry: ${{ vars.REGISTRY_HOST }}
           username: ${{ secrets.REGISTRY_USERNAME }}
@@ -172,7 +199,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ vars.IMAGE_REPOSITORY }}
+          images: ${{ steps.target.outputs.image }}
           flavor: |
             latest=false
           tags: |

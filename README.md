@@ -6,7 +6,7 @@
 
 [English](README.en.md) | 简体中文
 
-PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，单个静态二进制）。可以直接装在节点上由 systemd 管理，也可以用 DaemonSet 部署。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com) 和 [Pulsetic](https://pulsetic.com)。
+PawPulse 是一个跑在 Kubernetes 每个节点上的轻量监控 agent（Rust 编写，单个静态二进制）。可以直接装在节点上由 systemd 管理，也可以用 DaemonSet 部署。它在节点本地判断你选中的 Service 是否健康，并把结果以心跳的形式上报给 [Better Stack](https://betterstack.com)、[Pulsetic](https://pulsetic.com) 或自建的 [Gatus](https://github.com/TwiN/gatus)。
 
 它解决的问题：外部拨测只能看到入口，看不到集群内部某个 Service 在某个节点上已经没有可用后端。PawPulse 从集群内部看，并且不需要在集群里再部署一套 Prometheus。
 
@@ -111,6 +111,8 @@ pawpulse discover -o targets.yaml \
 pawpulse discover --check --existing targets.yaml # CI：已纳管的服务都配了 readinessProbe 吗
 ```
 
+DaemonSet 部署下没有 systemd，首页的 `s`、`l` 改为显示 DaemonSet 状态和各节点 agent 的日志：在 Pod 里直接请求 Kubernetes API，在 Pod 外执行 `kubectl`。`d` 在 Pod 里改为 `pawpulse discover --dry-run`（只列出 Service）；结果不论成败都显示在首页下方的面板里，`PgUp`/`PgDn` 滚动，`Esc` 关闭。打开方式：`kubectl -n pawpulse exec -it ds/pawpulse -- /pawpulse`。
+
 首页在不是终端的环境里（管道、脚本）会退回打印帮助。颜色遵守 `NO_COLOR`。
 
 ## 配置
@@ -143,7 +145,7 @@ targets:
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `service` | 必填 | `namespace/name` |
-| `sinks` | 必填 | `betterstack`、`pulsetic`，至少一个 |
+| `sinks` | 必填 | `betterstack`、`pulsetic`、`gatus`，至少一个 |
 | `down_after` | `90s` | 不健康持续多久才判 Down，可为 `0s` |
 | `scaled_to_zero` | `up` | 被 KEDA 空闲缩到 0 时上报什么。`up`：正常；`down`：异常，持续 `down_after` 后报 Down。只对由 KEDA 伸缩的 Service 起作用，见 [KEDA 缩到 0](#keda-缩到-0) |
 | `probe` | 无 | 可选。省略时只看就绪后端数 |
@@ -174,13 +176,18 @@ heartbeats:
   mx-space/mx-server:
     betterstack: https://incidents.betterstack.com/api/v1/heartbeat/<TOKEN>
     pulsetic: <PULSETIC_HEARTBEAT_URL>
+    gatus: https://<GATUS>/api/v1/endpoints/<KEY>/external
 metrics:                # 可选：上报指标
   betterstack:
     host: <INGESTING_HOST>
     token: <SOURCE_TOKEN>
+gatus:                  # 用了 gatus sink 就必填
+  token: <TOKEN>
 ```
 
 键必须与 targets 里的 `service` 一致（`pawpulse check` 会核对）。文件每 60 秒检查一次，变化后自动重新加载。
+
+`gatus` 的地址是 Gatus 里一个 [external endpoint](https://github.com/TwiN/gatus#external-endpoints) 的推送地址：`<KEY>` 是它的 `group` 和 `name` 用 `_` 连起来，`/`、空格等字符换成 `-`，例如 group `pawpulse`、name `mx-space/mx-server` 的键是 `pawpulse_mx-space-mx-server`。`gatus.token` 是这些 endpoint 的 `token`，所有服务共用一个，推送时作为 `Authorization: Bearer` 发送。Gatus 那边给 endpoint 配上 `heartbeat.interval`（比如 `5m`），agent 停了、节点没了，也会因为收不到推送而告警。
 
 ### `pawpulse run` 的环境变量
 
@@ -200,15 +207,15 @@ systemd 部署时写在 `/etc/pawpulse/pawpulse.env`，改完执行 `sudo pawpul
 
 ## 上报行为
 
-| 状态 | Better Stack | Pulsetic |
-|---|---|---|
-| Up | `GET <心跳 URL>` | `GET <心跳 URL>` |
-| Down | `<心跳 URL>/fail`，带失败原因 | 停止发送心跳，由 Pulsetic 超时告警 |
-| 没有后端 Pod，不由 KEDA 伸缩（或没检测到 KEDA） | 持续 `down_after` 后同 Down，原因为 `no backend pods: service is not scaled to zero by KEDA` | 同 Down |
-| KEDA 空闲缩到 0，`scaled_to_zero: up`（默认） | 同 Up | 同 Up |
-| KEDA 空闲缩到 0，`scaled_to_zero: down` | 持续 `down_after` 后同 Down，原因为 `scaled to zero: service has no backend pods` | 同 Down |
-| 没有后端 Pod，而 KEDA 的状态说明不该为零 | 持续 `down_after` 后同 Down，原因为 `no backend pods: <KEDA 一侧的说明>` | 同 Down |
-| 未知 / Pod 都在别的节点上 | 不发送 | 不发送 |
+| 状态 | Better Stack | Pulsetic | Gatus |
+|---|---|---|---|
+| Up | `GET <心跳 URL>` | `GET <心跳 URL>` | `POST <URL>?success=true` |
+| Down | `<心跳 URL>/fail`，带失败原因 | 停止发送心跳，由 Pulsetic 超时告警 | `POST <URL>?success=false&error=<失败原因>` |
+| 没有后端 Pod，不由 KEDA 伸缩（或没检测到 KEDA） | 持续 `down_after` 后同 Down，原因为 `no backend pods: service is not scaled to zero by KEDA` | 同 Down | 同 Down |
+| KEDA 空闲缩到 0，`scaled_to_zero: up`（默认） | 同 Up | 同 Up | 同 Up |
+| KEDA 空闲缩到 0，`scaled_to_zero: down` | 持续 `down_after` 后同 Down，原因为 `scaled to zero: service has no backend pods` | 同 Down | 同 Down |
+| 没有后端 Pod，而 KEDA 的状态说明不该为零 | 持续 `down_after` 后同 Down，原因为 `no backend pods: <KEDA 一侧的说明>` | 同 Down | 同 Down |
+| 未知 / Pod 都在别的节点上 | 不发送 | 不发送 | 不发送 |
 
 没有后端 Pod 时没有哪个节点"拥有"这个服务，所以每个节点上的 agent 都会上报。
 
@@ -250,7 +257,7 @@ KEDA 支持是内置的可选模块，不需要配置：agent 启动时（之后
 
 ## 安全
 
-- 只读权限：ClusterRole 只能 list/watch `services`、`pods`、`endpointslices`，以及 KEDA 的 `scaledobjects`、`interceptorroutes`（没装 KEDA 时后两条不起作用）；Role 只能读 `pawpulse-targets` 这一个 ConfigMap。不能读任何 Secret，也不读 KEDA 的 `TriggerAuthentication`（心跳地址通过卷挂载或本地文件提供）。
+- 只读权限：ClusterRole 只能 list/watch `services`、`pods`、`endpointslices`，以及 KEDA 的 `scaledobjects`、`interceptorroutes`（没装 KEDA 时后两条不起作用）；Role 只能读 `pawpulse-targets` 这一个 ConfigMap，以及 `pawpulse` 命名空间内的 DaemonSet 和 Pod 日志（给首页的 `s`、`l` 用）。不能读任何 Secret，也不读 KEDA 的 `TriggerAuthentication`（心跳地址通过卷挂载或本地文件提供）。
 - DaemonSet：容器以非 root（UID 65532）运行，根文件系统只读，丢弃全部 capabilities，不使用 hostNetwork，不监听任何端口。
 - systemd：以 root 运行（节点上的 kubeconfig 通常只有 root 能读），但去掉了全部 capabilities，文件系统只读，不监听任何端口；`systemd-analyze security` 评分 3.5（OK）。不想给管理员 kubeconfig 时用 `deploy/host/rbac.yaml` 生成只读的。
 - 心跳 URL 和 token 不会出现在日志里。
@@ -286,7 +293,7 @@ src/
   discovery/         watch 集群，生成每个 Service 的本节点视图
   collect/           HTTP/TCP 探测、节点指标
   state.rs           健康状态机（纯函数）
-  sink/              Better Stack、Pulsetic、指标推送
+  sink/              Better Stack、Pulsetic、Gatus、指标推送
   runtime.rs         调度：每个 target 一个评估循环
   config.rs          targets / heartbeats 解析与热加载
 deploy/              kustomize 清单、宿主机部署用的只读 RBAC、NetworkPolicy 片段、准入策略

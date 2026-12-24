@@ -78,7 +78,9 @@ sops --encrypt --in-place heartbeats-<cluster>.secret.yaml
 
 ## 4. 发布镜像
 
-`release.yml` 默认只发布二进制；在 GitHub 仓库里配置下面这些之后，打 tag 时才会同时构建并推送镜像：
+打 tag 时，`release.yml` 发布二进制，同时构建镜像并推到本仓库的 GitHub Container Registry：`ghcr.io/<owner>/<repo>`（全小写），用工作流自带的 `GITHUB_TOKEN`，不需要配置。包第一次推送后是私有的，要免登录拉取，在包的设置里改成 Public。
+
+要改推别的镜像仓库，在 GitHub 仓库里配置：
 
 | 类型 | 名称 | 示例 |
 |---|---|---|

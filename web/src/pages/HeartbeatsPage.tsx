@@ -15,13 +15,14 @@ import { Input } from '../components/ui/form';
 type Item = Heartbeats['items'][number];
 type SinkRow = Item['sinks'][number];
 
-const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic' };
+const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic', gatus: 'Gatus' };
 
 export function HeartbeatsPage() {
   const q = useQuery({ queryKey: ['heartbeats'], queryFn: api.heartbeats, staleTime: 0 });
   const items = q.data?.items ?? [];
   const used = items.filter((i) => i.in_targets);
   const unused = items.filter((i) => !i.in_targets);
+  const gatusWanted = used.some((i) => i.sinks.some((s) => s.sink === 'gatus' && s.required));
   return (
     <>
       <PageHead title={t('Heartbeat URLs', '心跳 URL')} desc={t('Enter the heartbeat URL for each monitoring platform, per Service. Saved URLs are only shown masked.', '为每个服务填写各监控平台的心跳地址。已保存的地址只显示打码后的形式。')} />
@@ -33,6 +34,11 @@ export function HeartbeatsPage() {
           {q.data.metrics.configured && (
             <Notice tone="info">
               {t('Metrics reporting is configured', '指标上报已配置')}{q.data.metrics.host ? <>{t(', target host ', '，目标主机 ')}<Mono>{q.data.metrics.host}</Mono></> : null}{t('.', '。')}
+            </Notice>
+          )}
+          {gatusWanted && !q.data.gatus.configured && (
+            <Notice tone="warn">
+              {t('The gatus sink also needs the token of the external endpoints: add ', 'gatus sink 还要外部端点的 token：在心跳文件里加上 ')}<Mono>gatus.token</Mono>{t(' to the heartbeats file.', '。')}
             </Notice>
           )}
           {used.length === 0 && unused.length === 0 && <Empty>{t('No Services are monitored yet. Select some on the Services page first.', '还没有纳管任何服务，请先到「选择服务」页勾选。')}</Empty>}

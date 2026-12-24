@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pawpulse::cli::home::{Action, App, Cluster, Loaded, render};
+use pawpulse::cli::remote::RemoteResult;
 use pawpulse::cli::service::DaemonStatus;
 use pawpulse::config::{parse_heartbeats, parse_targets};
 use pawpulse::host::{HostEnv, Settings};
@@ -233,4 +234,91 @@ fn keys_move_selection_within_bounds_and_pick_actions() {
     let mut app = self::app();
     app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert_eq!(app.action, Some(Action::Quit));
+}
+
+fn pod_app() -> App {
+    let mut app = app();
+    app.settings = Settings::resolve(HostEnv::from_vars(HashMap::new()));
+    app.daemon = Some(DaemonStatus::Unsupported);
+    app.in_pod = true;
+    app
+}
+
+#[test]
+fn in_a_pod_shortcuts_run_commands_and_stay_on_the_home_screen() {
+    for (code, expected) in [
+        ('s', "DaemonSet 状态（pawpulse）"),
+        ('l', "agent 日志"),
+        ('d', "pawpulse discover --dry-run"),
+    ] {
+        for ok in [true, false] {
+            let mut app = pod_app();
+            key(&mut app, KeyCode::Char(code));
+            assert_eq!(app.action, None);
+            let command = app.pending.take().expect("应有待执行的命令");
+            assert!(command.display().starts_with(expected));
+            assert!(draw(&mut app, 120, 40).contains("执行中"));
+
+            // 没跑完时再按不会重复执行。
+            key(&mut app, KeyCode::Char(code));
+            assert_eq!(app.pending, None);
+
+            let lines = vec!["命令的输出".to_owned()];
+            app.finish_command(&command, RemoteResult { ok, lines });
+            let screen = draw(&mut app, 120, 40);
+            println!("{screen}");
+            assert!(screen.contains("命令的输出"));
+            assert!(screen.contains("blog/api"), "表格仍在");
+            assert_eq!(app.action, None);
+
+            // Esc 先关面板，再按才退出。
+            key(&mut app, KeyCode::Esc);
+            assert!(app.output.is_none());
+            assert_eq!(app.action, None);
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(app.action, Some(Action::Quit));
+        }
+    }
+}
+
+#[test]
+fn outside_the_pod_only_status_and_logs_are_replaced() {
+    let outside = || {
+        let mut app = pod_app();
+        app.in_pod = false;
+        app.settings.env = HostEnv::default();
+        app
+    };
+    for code in ['s', 'l'] {
+        let mut app = outside();
+        key(&mut app, KeyCode::Char(code));
+        assert_eq!(app.action, None);
+        let command = app.pending.take().unwrap();
+        assert!(command.display().starts_with("kubectl -n pawpulse "));
+    }
+    let mut app = outside();
+    key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.action, Some(Action::Discover));
+}
+
+#[test]
+fn output_panel_scrolls_within_bounds_and_survives_small_terminals() {
+    let mut app = pod_app();
+    key(&mut app, KeyCode::Char('l'));
+    let command = app.pending.take().unwrap();
+    let lines = (0..200)
+        .map(|i| format!("line-{i:03} {}", "长".repeat(80)))
+        .collect();
+    app.finish_command(&command, RemoteResult { ok: true, lines });
+    assert!(
+        draw(&mut app, 100, 30).contains("line-199"),
+        "日志先显示最新的"
+    );
+    for _ in 0..200 {
+        key(&mut app, KeyCode::PageUp);
+    }
+    assert!(draw(&mut app, 100, 30).contains("line-000"));
+    for (w, h) in [(1, 1), (5, 40), (20, 5), (40, 12), (80, 24)] {
+        draw(&mut app, w, h);
+    }
 }

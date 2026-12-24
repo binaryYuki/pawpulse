@@ -57,9 +57,10 @@ fn parse_sink(s: &str) -> Result<SinkKind, String> {
     match s {
         "betterstack" => Ok(SinkKind::Betterstack),
         "pulsetic" => Ok(SinkKind::Pulsetic),
+        "gatus" => Ok(SinkKind::Gatus),
         other => Err(tf!(
-            "unknown sink `{other}`, choose betterstack or pulsetic",
-            "未知 sink `{other}`，可选 betterstack、pulsetic"
+            "unknown sink `{other}`, choose betterstack, pulsetic or gatus",
+            "未知 sink `{other}`，可选 betterstack、pulsetic、gatus"
         )),
     }
 }

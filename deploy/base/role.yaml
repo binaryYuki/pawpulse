@@ -1,4 +1,4 @@
-# 命名空间内 Role：只允许读取自己的 targets ConfigMap（decisions D3）。
+# 命名空间内 Role：只读，targets ConfigMap（decisions D3）以及首页要看的状态和日志。
 # 程序 list/watch 时带 fieldSelector metadata.name=pawpulse-targets，apiserver 把它当作
 # 资源名参与授权，所以 resourceNames 限定下请求能通过；不带该 selector 的 list 会被拒绝。
 apiVersion: rbac.authorization.k8s.io/v1
@@ -13,6 +13,14 @@ rules:
     resources: ["configmaps"]
     resourceNames: ["pawpulse-targets"]
     verbs: ["get", "list", "watch"]
+  # 下面两条只给首页用（kubectl exec 进 Pod 后按 s / l）：看 DaemonSet 的就绪数、agent 自己的日志。
+  # 只在本命名空间生效；agent 本身不用它们，不需要首页的话可以删掉。
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -200,6 +200,25 @@ fn check_fails_on_missing_urls_and_warns_on_orphans() {
 }
 
 #[test]
+fn check_fails_when_gatus_sink_has_no_token() {
+    let targets = parse_targets("targets:\n  - service: blog/api\n    sinks: [gatus]\n")
+        .map_err(|e| e.to_string());
+    let without = parse_heartbeats("heartbeats:\n  blog/api: { gatus: 'https://g/x/external' }\n")
+        .map_err(|e| e.to_string());
+    let items = check_config(&targets, &without);
+    let fails = levels(&items, Level::Fail);
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert!(fails[0].contains("gatus.token"));
+
+    let with = parse_heartbeats(
+        "heartbeats:\n  blog/api: { gatus: 'https://g/x/external' }\ngatus: { token: t }\n",
+    )
+    .map_err(|e| e.to_string());
+    let items = check_config(&targets, &with);
+    assert!(levels(&items, Level::Fail).is_empty(), "{items:?}");
+}
+
+#[test]
 fn check_reports_invalid_files_without_cross_checking() {
     let items = check_config(
         &Err("第 3 行不对".into()),

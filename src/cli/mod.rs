@@ -1,6 +1,7 @@
 pub mod check;
 pub mod discover;
 pub mod home;
+pub mod remote;
 pub mod service;
 pub mod set;
 pub mod style;

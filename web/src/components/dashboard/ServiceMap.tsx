@@ -8,7 +8,7 @@ import { Badge } from '../ui/badge';
 import { Tooltip } from '../ui/tooltip';
 import { splitService, statusMeta } from './status';
 
-const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic' };
+const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic', gatus: 'Gatus' };
 
 /** 两列之间的箭头。纯装饰：关系已经由同一行的左右顺序和表头说明。 */
 function Arrow() {

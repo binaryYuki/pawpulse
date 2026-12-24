@@ -273,9 +273,20 @@ metrics:
     token: metrics-token
 ";
 
+const HEARTBEATS_GATUS: &str = "\
+heartbeats:
+  blog/api:
+    gatus: https://probe.example.com/api/v1/endpoints/pawpulse_blog-api/external
+gatus:
+  token: gatus-token
+";
+
 #[test]
 fn heartbeats_render_round_trips() {
     let hb = parse_heartbeats(HEARTBEATS).unwrap();
+    assert_eq!(parse_heartbeats(&render_heartbeats(&hb)).unwrap(), hb);
+    let hb = parse_heartbeats(HEARTBEATS_GATUS).unwrap();
+    assert!(hb.gatus.is_some());
     assert_eq!(parse_heartbeats(&render_heartbeats(&hb)).unwrap(), hb);
     let empty = parse_heartbeats("heartbeats: {}\n").unwrap();
     assert_eq!(parse_heartbeats(&render_heartbeats(&empty)).unwrap(), empty);

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-PawPulse is a lightweight monitoring agent that runs on every Kubernetes node (written in Rust, a single static binary). Install it directly on the nodes under systemd, or deploy it as a DaemonSet. It decides, locally on each node, whether the Services you picked are healthy, and reports the result as heartbeats to [Better Stack](https://betterstack.com) and [Pulsetic](https://pulsetic.com).
+PawPulse is a lightweight monitoring agent that runs on every Kubernetes node (written in Rust, a single static binary). Install it directly on the nodes under systemd, or deploy it as a DaemonSet. It decides, locally on each node, whether the Services you picked are healthy, and reports the result as heartbeats to [Better Stack](https://betterstack.com), [Pulsetic](https://pulsetic.com) or a self-hosted [Gatus](https://github.com/TwiN/gatus).
 
 The problem it solves: external uptime checks only see your ingress. They can't tell you that a Service has no usable backend on a particular node. PawPulse looks from inside the cluster, and you don't need to run a Prometheus stack for it.
 
@@ -107,6 +107,8 @@ pawpulse discover -o targets.yaml \
 pawpulse discover --check --existing targets.yaml # CI: does every monitored Service have a readinessProbe
 ```
 
+A DaemonSet deployment has no systemd, so on the home screen `s` and `l` show the DaemonSet status and the agent logs from every node instead: through the Kubernetes API inside a Pod, through `kubectl` outside one. `d` inside a Pod runs `pawpulse discover --dry-run` (lists Services only). The result, success or failure, appears in a panel at the bottom of the home screen: `PgUp`/`PgDn` scroll, `Esc` closes it. To open it: `kubectl -n pawpulse exec -it ds/pawpulse -- /pawpulse`.
+
 When stdout is not a terminal (pipes, scripts) the home screen falls back to printing help. Colours respect `NO_COLOR`. The interface, prompts and most log messages are currently in Chinese.
 
 ## Configuration
@@ -139,7 +141,7 @@ targets:
 | Field | Default | Meaning |
 |---|---|---|
 | `service` | required | `namespace/name` |
-| `sinks` | required | `betterstack`, `pulsetic`; at least one |
+| `sinks` | required | `betterstack`, `pulsetic`, `gatus`; at least one |
 | `down_after` | `90s` | How long the target must stay unhealthy before it goes Down. `0s` is allowed |
 | `scaled_to_zero` | `up` | What to report when KEDA has scaled the idle Service to zero. `up`: healthy. `down`: unhealthy, reported Down after `down_after`. Only applies to Services scaled by KEDA; see [KEDA scale to zero](#keda-scale-to-zero) |
 | `probe` | none | Optional. Without it, only the ready-backend count is used |
@@ -170,13 +172,18 @@ heartbeats:
   mx-space/mx-server:
     betterstack: https://incidents.betterstack.com/api/v1/heartbeat/<TOKEN>
     pulsetic: <PULSETIC_HEARTBEAT_URL>
+    gatus: https://<GATUS>/api/v1/endpoints/<KEY>/external
 metrics:                # optional: push metrics
   betterstack:
     host: <INGESTING_HOST>
     token: <SOURCE_TOKEN>
+gatus:                  # required when the gatus sink is used
+  token: <TOKEN>
 ```
 
 Keys must match `service` in the targets (`pawpulse check` verifies this). The file is checked every 60 seconds and reloaded when it changes.
+
+A `gatus` URL is the push address of an [external endpoint](https://github.com/TwiN/gatus#external-endpoints) in Gatus. `<KEY>` is its `group` and `name` joined by `_`, with `/`, spaces and the like turned into `-`: group `pawpulse` and name `mx-space/mx-server` give `pawpulse_mx-space-mx-server`. `gatus.token` is those endpoints' `token`, one for all Services, sent as `Authorization: Bearer`. Give the endpoints a `heartbeat.interval` in Gatus (say `5m`) so that an agent or node gone silent alerts too.
 
 ### Environment variables for `pawpulse run`
 
@@ -196,15 +203,15 @@ Under systemd these live in `/etc/pawpulse/pawpulse.env`; run `sudo pawpulse ser
 
 ## What gets reported
 
-| State | Better Stack | Pulsetic |
-|---|---|---|
-| Up | `GET <heartbeat URL>` | `GET <heartbeat URL>` |
-| Down | `<heartbeat URL>/fail` with the failure reason | Heartbeats stop; Pulsetic alerts on the missed heartbeat |
-| No backend Pods, not scaled by KEDA (or KEDA not detected) | same as Down after `down_after`, with the reason `no backend pods: service is not scaled to zero by KEDA` | same as Down |
-| Scaled to zero by KEDA while idle, `scaled_to_zero: up` (default) | same as Up | same as Up |
-| Scaled to zero by KEDA while idle, `scaled_to_zero: down` | same as Down after `down_after`, with the reason `scaled to zero: service has no backend pods` | same as Down |
-| No backend Pods, and KEDA's status says there should be some | same as Down after `down_after`, with the reason `no backend pods: <KEDA's explanation>` | same as Down |
-| Unknown / all Pods are on other nodes | nothing | nothing |
+| State | Better Stack | Pulsetic | Gatus |
+|---|---|---|---|
+| Up | `GET <heartbeat URL>` | `GET <heartbeat URL>` | `POST <URL>?success=true` |
+| Down | `<heartbeat URL>/fail` with the failure reason | Heartbeats stop; Pulsetic alerts on the missed heartbeat | `POST <URL>?success=false&error=<failure reason>` |
+| No backend Pods, not scaled by KEDA (or KEDA not detected) | same as Down after `down_after`, with the reason `no backend pods: service is not scaled to zero by KEDA` | same as Down | same as Down |
+| Scaled to zero by KEDA while idle, `scaled_to_zero: up` (default) | same as Up | same as Up | same as Up |
+| Scaled to zero by KEDA while idle, `scaled_to_zero: down` | same as Down after `down_after`, with the reason `scaled to zero: service has no backend pods` | same as Down | same as Down |
+| No backend Pods, and KEDA's status says there should be some | same as Down after `down_after`, with the reason `no backend pods: <KEDA's explanation>` | same as Down | same as Down |
+| Unknown / all Pods are on other nodes | nothing | nothing | nothing |
 
 No node "owns" a Service that has no Pods, so in that case the agent on every node reports.
 
@@ -246,7 +253,7 @@ Pushed to Better Stack when `metrics.betterstack` is set (this needs a Prometheu
 
 ## Security
 
-- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`, plus KEDA's `scaledobjects` and `interceptorroutes` (those two rules do nothing without KEDA); the Role can only read the one ConfigMap `pawpulse-targets`. PawPulse cannot read any Secret through the API, and does not read KEDA's `TriggerAuthentication` (heartbeat URLs arrive as a mounted volume or a local file).
+- Read-only access: the ClusterRole can only list and watch `services`, `pods`, and `endpointslices`, plus KEDA's `scaledobjects` and `interceptorroutes` (those two rules do nothing without KEDA); the Role can only read the one ConfigMap `pawpulse-targets`, plus DaemonSets and Pod logs in the `pawpulse` namespace (for `s` and `l` on the home screen). PawPulse cannot read any Secret through the API, and does not read KEDA's `TriggerAuthentication` (heartbeat URLs arrive as a mounted volume or a local file).
 - DaemonSet: the container runs as non-root (UID 65532) with a read-only root filesystem, all capabilities dropped, no hostNetwork, and no listening port.
 - systemd: runs as root (node kubeconfigs are usually readable by root only) but with every capability dropped, a read-only filesystem, and no listening port; `systemd-analyze security` rates it 3.5 (OK). Use `deploy/host/rbac.yaml` to give it a read-only kubeconfig instead of the admin one.
 - Heartbeat URLs and tokens never appear in logs.
@@ -282,7 +289,7 @@ src/
   discovery/         watches the cluster, builds a per-node view of each Service
   collect/           HTTP/TCP probing, node metrics
   state.rs           health state machine (pure functions)
-  sink/              Better Stack, Pulsetic, metrics push
+  sink/              Better Stack, Pulsetic, Gatus, metrics push
   runtime.rs         scheduling: one evaluation loop per target
   config.rs          parsing and hot reload of targets / heartbeats
 deploy/              kustomize manifests, read-only RBAC for host deployment, NetworkPolicy snippets, admission policy

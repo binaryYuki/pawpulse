@@ -24,6 +24,7 @@ src/state.rs               collector   状态机（纯函数）
 src/sink/mod.rs            sinks
 src/sink/betterstack.rs    sinks       心跳
 src/sink/pulsetic.rs       sinks       心跳
+src/sink/gatus.rs          sinks       心跳（自建 Gatus 的 external endpoint）
 src/sink/metrics.rs        sinks       Better Stack 指标（T10）
 tests/                     各角色只加自己模块的文件，文件名以模块名开头
 Dockerfile, .github/       platform
@@ -44,7 +45,7 @@ pub enum ProbeKind {
 }
 pub enum Scheme { Http, Https }          // https 探测不校验证书（目标是 Pod IP）
 
-pub enum SinkKind { Betterstack, Pulsetic }
+pub enum SinkKind { Betterstack, Pulsetic, Gatus }
 
 pub struct Target {
     pub service: ServiceRef,
@@ -167,11 +168,13 @@ pub trait Sink: Send + Sync {
 
 心跳 sink 行为：
 
-| health | Better Stack | Pulsetic |
-|---|---|---|
-| Up | `GET <url>` | `GET <url>` |
-| Down | `POST <url>/fail`，body = `reason`（见 decisions Q4） | 不发请求 |
-| Unknown | 不发请求 | 不发请求 |
+| health | Better Stack | Pulsetic | Gatus |
+|---|---|---|---|
+| Up | `GET <url>` | `GET <url>` | `POST <url>?success=true` |
+| Down | `POST <url>/fail`，body = `reason`（见 decisions Q4） | 不发请求 | `POST <url>?success=false&error=<reason>`，reason 截到 1000 字节 |
+| Unknown | 不发请求 | 不发请求 | 不发请求 |
+
+Gatus 的请求带 `Authorization: Bearer <gatus.token>`；用了 gatus sink 而心跳文件没有 `gatus.token` 时，每次上报都返回错误（`check` 判失败），不发请求。
 
 出站请求超时 10s；失败按 1s、2s、4s 重试最多 3 次后放弃本轮，不补传。target 的 `sinks` 里没列的 sink 不调用；心跳文件里缺该 target 的 URL 时记一条 warn 日志并跳过，不 panic。
 
@@ -204,6 +207,8 @@ metrics:                     # 可选，T10 起使用
   betterstack:
     host: sXXXX.eu-nbg-2.betterstackdata.com     # 示例，以 source 页面显示的为准
     token: XXXX
+gatus:                       # 用了 gatus sink 时必填；每个服务的 gatus URL 是 external endpoint 的推送地址
+  token: XXXX
 ```
 
 `run` 每 60s 检查文件 mtime，变了就重载。URL 和 token 的 `Debug`/日志输出必须打码。

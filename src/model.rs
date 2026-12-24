@@ -117,6 +117,8 @@ impl ProbeKind {
 pub enum SinkKind {
     Betterstack,
     Pulsetic,
+    /// 自建的 Gatus（external endpoint），推送时带心跳文件里 `gatus.token` 的 Bearer token。
+    Gatus,
 }
 
 impl SinkKind {
@@ -124,6 +126,7 @@ impl SinkKind {
         match self {
             Self::Betterstack => "betterstack",
             Self::Pulsetic => "pulsetic",
+            Self::Gatus => "gatus",
         }
     }
 }
@@ -471,11 +474,18 @@ pub struct MetricsEndpoint {
     pub token: SecretString,
 }
 
+/// 心跳文件的 `gatus` 段：gatus sink 推送时用的 Bearer token（external endpoint 的 `token`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatusSettings {
+    pub token: SecretString,
+}
+
 /// 心跳文件（contracts.md §4）的解析结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Heartbeats {
     pub urls: HashMap<ServiceRef, HashMap<SinkKind, SecretString>>,
     pub metrics: Option<MetricsEndpoint>,
+    pub gatus: Option<GatusSettings>,
 }
 
 impl Heartbeats {
@@ -485,6 +495,10 @@ impl Heartbeats {
 
     pub fn metrics(&self) -> Option<&MetricsEndpoint> {
         self.metrics.as_ref()
+    }
+
+    pub fn gatus(&self) -> Option<&GatusSettings> {
+        self.gatus.as_ref()
     }
 }
 

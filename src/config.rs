@@ -14,9 +14,9 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::model::{
-    ConfigError, DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, Heartbeats, MIN_INTERVAL,
-    MetricsEndpoint, ProbeKind, ProbeMode, ProbeSpec, ScaledToZero, Scheme, SecretString,
-    ServiceRef, SinkKind, Target,
+    ConfigError, DEFAULT_DOWN_AFTER, DEFAULT_INTERVAL, DEFAULT_TIMEOUT, GatusSettings, Heartbeats,
+    MIN_INTERVAL, MetricsEndpoint, ProbeKind, ProbeMode, ProbeSpec, ScaledToZero, Scheme,
+    SecretString, ServiceRef, SinkKind, Target,
 };
 use crate::{t, tf};
 
@@ -231,6 +231,13 @@ struct RawHeartbeatsFile {
     #[serde(default)]
     heartbeats: HashMap<String, HashMap<SinkKind, String>>,
     metrics: Option<RawMetrics>,
+    gatus: Option<RawGatus>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGatus {
+    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,7 +322,25 @@ pub fn parse_heartbeats(yaml: &str) -> Result<Heartbeats, ConfigError> {
         None => None,
     };
 
-    Ok(Heartbeats { urls, metrics })
+    let gatus = match raw.gatus {
+        Some(g) => {
+            if g.token.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    t!("gatus: token must not be empty", "gatus: token 不能为空").to_owned(),
+                ));
+            }
+            Some(GatusSettings {
+                token: SecretString::new(g.token.trim()),
+            })
+        }
+        None => None,
+    };
+
+    Ok(Heartbeats {
+        urls,
+        metrics,
+        gatus,
+    })
 }
 
 /// 把心跳配置渲染回文件。键按字典序输出，保证重复写入结果稳定。
@@ -334,10 +359,16 @@ pub fn render_heartbeats(hb: &Heartbeats) -> String {
         betterstack: Endpoint<'a>,
     }
     #[derive(serde::Serialize)]
+    struct Gatus<'a> {
+        token: &'a str,
+    }
+    #[derive(serde::Serialize)]
     struct File<'a> {
         heartbeats: BTreeMap<String, BTreeMap<&'static str, &'a str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         metrics: Option<Metrics<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gatus: Option<Gatus<'a>>,
     }
 
     let file = File {
@@ -358,6 +389,9 @@ pub fn render_heartbeats(hb: &Heartbeats) -> String {
                 host: &m.host,
                 token: m.token.expose(),
             },
+        }),
+        gatus: hb.gatus.as_ref().map(|g| Gatus {
+            token: g.token.expose(),
         }),
     };
     let body = serde_yaml_ng::to_string(&file).unwrap_or_else(|_| "heartbeats: {}\n".to_owned());
@@ -504,7 +538,12 @@ pub const TARGETS_FILE_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 /// 文件缺失或无效时保留上一份有效配置并持续重试。必须在 tokio 运行时内调用。
 pub fn spawn_targets_file_watch(path: PathBuf) -> watch::Receiver<Arc<Vec<Target>>> {
     let (tx, rx) = watch::channel(Arc::new(Vec::new()));
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // mtime 之外也比大小：两次写入落在同一个时间戳刻度里时 mtime 不变，只看它会漏掉改动。
+    let mtime = |p: &Path| {
+        std::fs::metadata(p)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok()
+    };
 
     // 首次加载同步完成，调用方拿到 rx 时已经是文件里的内容。
     let mut seen = mtime(&path);

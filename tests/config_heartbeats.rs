@@ -12,12 +12,16 @@ heartbeats:
   mx-space/mx-server:
     betterstack: https://incidents.betterstack.com/api/v1/heartbeat/SECRETTOKENAAA
     pulsetic: https://app.pulsetic.com/api/v1/heartbeat/SECRETTOKENBBB
+    gatus: https://probe.example.invalid/api/v1/endpoints/pawpulse_mx-space-mx-server/external
   yugabyte/yb-tserver:
     betterstack: https://incidents.betterstack.com/api/v1/heartbeat/SECRETTOKENCCC
 metrics:
   betterstack:
     host: s123.eu-nbg-2.betterstackdata.com
     token: SECRETMETRICSTOKEN
+gatus:
+  token: |
+    SECRETGATUSTOKEN
 "#;
 
     fn write_tmp(content: &str) -> tempfile_guard::Tmp {
@@ -74,6 +78,31 @@ metrics:
     }
 
     #[test]
+    fn gatus_段解析并去掉首尾空白() {
+        let f = write_tmp(FULL);
+        let hb = load_heartbeats(&f.0).unwrap();
+        // 块标量带尾部换行，进了 Authorization 头就是非法值。
+        assert_eq!(hb.gatus().unwrap().token.expose(), "SECRETGATUSTOKEN");
+        let mx = ServiceRef::new("mx-space", "mx-server");
+        assert!(
+            hb.url(&mx, SinkKind::Gatus)
+                .unwrap()
+                .expose()
+                .ends_with("/external")
+        );
+        let f = write_tmp("heartbeats: {}\n");
+        assert!(load_heartbeats(&f.0).unwrap().gatus().is_none());
+    }
+
+    #[test]
+    fn 拒绝空的_gatus_token_和多余字段() {
+        let f = write_tmp("heartbeats: {}\ngatus:\n  token: \"  \"\n");
+        assert!(load_heartbeats(&f.0).is_err());
+        let f = write_tmp("heartbeats: {}\ngatus:\n  token: t\n  url: https://x.invalid\n");
+        assert!(load_heartbeats(&f.0).is_err());
+    }
+
+    #[test]
     fn 缺_metrics_段不报错() {
         let f = write_tmp("heartbeats:\n  a/b:\n    betterstack: https://example.invalid/hb/TOK\n");
         let hb = load_heartbeats(&f.0).unwrap();
@@ -94,6 +123,8 @@ metrics:
             "SECRETTOKENBBB",
             "SECRETTOKENCCC",
             "SECRETMETRICSTOKEN",
+            "SECRETGATUSTOKEN",
+            "probe.example.invalid",
             "incidents.betterstack.com",
             "app.pulsetic.com",
         ] {

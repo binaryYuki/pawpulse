@@ -78,7 +78,9 @@ sops --encrypt --in-place heartbeats-<cluster>.secret.yaml
 
 ## 4. Publish the image
 
-By default `release.yml` publishes binaries only. It also builds and pushes the image on a tag once the GitHub repository has these configured:
+On a tag, `release.yml` publishes the binaries and also builds and pushes the image to the repository's own GitHub Container Registry, `ghcr.io/<owner>/<repo>` in lower case, with the workflow's `GITHUB_TOKEN`: nothing to configure. The package starts private; to pull it without credentials, make it Public in the package's settings.
+
+To push to another registry instead, configure these in the GitHub repository:
 
 | Kind | Name | Example |
 |---|---|---|

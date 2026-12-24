@@ -23,6 +23,7 @@ use ratatui::widgets::{
 use tokio::sync::mpsc;
 
 use crate::cli::check::load_targets_configmap;
+use crate::cli::remote::{RemoteCommand, RemoteResult};
 use crate::cli::service::{DaemonStatus, daemon_status};
 use crate::cli::style;
 use crate::config::{load_heartbeats, load_targets_file};
@@ -76,6 +77,18 @@ pub enum Cluster {
     Failed(String),
 }
 
+/// 表格下方的命令输出面板。
+#[derive(Debug, Clone)]
+pub struct OutputPanel {
+    pub command: RemoteCommand,
+    /// `None` 表示还在执行。
+    pub result: Option<RemoteResult>,
+    /// 补充说明，显示在输出之后。
+    hint: Option<String>,
+    /// 第一条可见行（折行之后）；绘制时会收回到有效范围内。
+    scroll: usize,
+}
+
 pub struct App {
     pub settings: Settings,
     /// kubeconfig 的当前 context，只用于展示。
@@ -91,6 +104,11 @@ pub struct App {
     /// 动画帧计数。
     pub tick: u64,
     pub action: Option<Action>,
+    /// 首页自己跑在 Pod 里（`kubectl exec` 进来的）。
+    pub in_pod: bool,
+    pub output: Option<OutputPanel>,
+    /// 等事件循环取走去执行的命令。
+    pub pending: Option<RemoteCommand>,
     theme: Theme,
 }
 
@@ -116,6 +134,9 @@ impl App {
             table: TableState::default().with_selected(Some(0)),
             tick: 0,
             action: None,
+            in_pod: false,
+            output: None,
+            pending: None,
             theme: Theme::detect(),
         }
     }
@@ -159,6 +180,76 @@ impl App {
         rows
     }
 
+    /// agent 是否以 DaemonSet 部署：首页就在 Pod 里，或者本机没有守护进程而集群里有
+    /// targets ConfigMap。
+    fn daemonset_mode(&self) -> bool {
+        self.in_pod
+            || (!self.settings.env.loaded
+                && self.settings.targets_file.is_none()
+                && self.targets.ready().is_some()
+                && matches!(
+                    self.daemon,
+                    Some(DaemonStatus::Unsupported | DaemonStatus::NotInstalled)
+                ))
+    }
+
+    /// `s` / `l` / `d`：宿主机部署下离开首页去执行；DaemonSet 部署下 systemd 那套不可用，
+    /// 改为在后台执行对应的命令，结果显示在面板里。
+    fn choose(&mut self, action: Action) {
+        // 在 Pod 外面，交互式的 discover 本来就能用。
+        let replace = self.in_pod || (self.daemonset_mode() && action != Action::Discover);
+        let command = replace
+            .then(|| {
+                RemoteCommand::for_action(
+                    action,
+                    &self.settings.namespace,
+                    self.settings.kubeconfig.as_deref(),
+                    self.in_pod,
+                )
+            })
+            .flatten();
+        let Some(command) = command else {
+            self.action = Some(action);
+            return;
+        };
+        // 上一条还没跑完时不重复执行。
+        if self.output.as_ref().is_some_and(|o| o.result.is_none()) {
+            return;
+        }
+        self.output = Some(OutputPanel {
+            command: command.clone(),
+            result: None,
+            hint: (action == Action::Discover).then(|| {
+                t!(
+                    "Targets cannot be saved from inside the Pod. Where you have a kubeconfig: pawpulse discover -o targets.yaml, then kubectl apply -f targets.yaml",
+                    "Pod 里不能保存 targets。请在有 kubeconfig 的机器上执行 pawpulse discover -o targets.yaml，再 kubectl apply -f targets.yaml"
+                )
+                .to_owned()
+            }),
+            // 日志看最新的，其余从头看。
+            scroll: if action == Action::Logs { usize::MAX } else { 0 },
+        });
+        self.pending = Some(command);
+    }
+
+    /// 命令执行完了。面板已关掉时丢弃结果。
+    pub fn finish_command(&mut self, command: &RemoteCommand, result: RemoteResult) {
+        if let Some(panel) = &mut self.output
+            && panel.result.is_none()
+            && panel.command == *command
+        {
+            if !result.ok
+                && let Some(kubectl) = command.kubectl_equivalent()
+            {
+                panel.hint = Some(tf!(
+                    "Or, on a machine with kubectl: {kubectl}",
+                    "也可以在装有 kubectl 的机器上执行：{kubectl}"
+                ));
+            }
+            panel.result = Some(result);
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
@@ -166,6 +257,23 @@ impl App {
         if self.show_help {
             self.show_help = false;
             return;
+        }
+        if let Some(panel) = &mut self.output {
+            match key.code {
+                KeyCode::Esc => {
+                    self.output = None;
+                    return;
+                }
+                KeyCode::PageDown => {
+                    panel.scroll = panel.scroll.saturating_add(5);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    panel.scroll = panel.scroll.saturating_sub(5);
+                    return;
+                }
+                _ => {}
+            }
         }
         let len = self.rows().len();
         let step = |table: &mut TableState, delta: isize| {
@@ -178,10 +286,10 @@ impl App {
                 self.action = Some(Action::Quit)
             }
             KeyCode::Char('q') | KeyCode::Esc => self.action = Some(Action::Quit),
-            KeyCode::Char('d') => self.action = Some(Action::Discover),
+            KeyCode::Char('d') => self.choose(Action::Discover),
             KeyCode::Char('c') => self.action = Some(Action::Check),
-            KeyCode::Char('s') => self.action = Some(Action::Status),
-            KeyCode::Char('l') => self.action = Some(Action::Logs),
+            KeyCode::Char('s') => self.choose(Action::Status),
+            KeyCode::Char('l') => self.choose(Action::Logs),
             KeyCode::Char('?') | KeyCode::Char('h') => self.show_help = true,
             KeyCode::Tab | KeyCode::Char('a') => {
                 self.show_all = !self.show_all;
@@ -335,11 +443,18 @@ fn pulse_line(theme: &Theme, width: usize, tick: u64) -> Line<'static> {
 pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     // 矮终端里让出状态卡片的位置，保证表格始终可用。
-    let cards_height = if area.height >= 20 { 5 } else { 0 };
-    let [header, cards, table, footer] = Layout::vertical([
+    let cards_from = if app.output.is_some() { 30 } else { 20 };
+    let cards_height = if area.height >= cards_from { 5 } else { 0 };
+    let output_height = if app.output.is_some() {
+        area.height.saturating_sub(6 + cards_height) * 3 / 5
+    } else {
+        0
+    };
+    let [header, cards, table, output, footer] = Layout::vertical([
         Constraint::Length(5),
         Constraint::Length(cards_height),
         Constraint::Min(3),
+        Constraint::Length(output_height),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -349,6 +464,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         render_cards(frame, app, cards);
     }
     render_table(frame, app, table);
+    render_output(frame, app, output);
     render_footer(frame, app, footer);
     if app.show_help {
         render_help(frame, app, area);
@@ -912,6 +1028,89 @@ fn render_table(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut app.table);
 }
 
+/// 按显示宽度折行。
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut used = 0;
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        let w = Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if used > 0 && used + w > width {
+            out.push(String::new());
+            used = 0;
+        }
+        if let Some(line) = out.last_mut() {
+            line.push(c);
+        }
+        used += w;
+    }
+    out
+}
+
+fn render_output(frame: &mut Frame, app: &mut App, area: Rect) {
+    let (theme, tick) = (app.theme, app.tick);
+    let Some(panel) = &mut app.output else {
+        return;
+    };
+    if area.height < 3 || area.width < 6 {
+        return;
+    }
+    let (mark, border) = match &panel.result {
+        None => (
+            Span::styled(format!(" {}", spinner(tick)), theme.dim()),
+            theme.dim(),
+        ),
+        Some(r) if r.ok => (Span::styled(" ✓", theme.green()), theme.green()),
+        Some(_) => (Span::styled(" ✗", theme.red()), theme.red()),
+    };
+    let title = Line::from(vec![
+        mark,
+        Span::styled(
+            format!(" {} ", panel.command.display()),
+            theme.brand().add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(title)
+        .title_bottom(Span::styled(
+            t!(
+                " PgUp/PgDn scroll · Esc close ",
+                " PgUp/PgDn 滚动 · Esc 关闭 "
+            ),
+            theme.dim(),
+        ))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    let width = inner.width as usize;
+
+    let mut lines: Vec<Line> = match &panel.result {
+        None => vec![Line::styled(t!("Running…", "执行中…"), theme.dim())],
+        Some(r) => r
+            .lines
+            .iter()
+            .flat_map(|l| wrap(l, width))
+            .map(Line::raw)
+            .collect(),
+    };
+    if panel.result.is_some() {
+        if let Some(hint) = &panel.hint {
+            lines.extend(
+                wrap(hint, width)
+                    .into_iter()
+                    .map(|l| Line::styled(l, theme.yellow())),
+            );
+        }
+        panel.scroll = panel
+            .scroll
+            .min(lines.len().saturating_sub(inner.height as usize));
+        lines.drain(..panel.scroll);
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let theme = &app.theme;
     let keys: [(&str, &str); 8] = [
@@ -1045,6 +1244,7 @@ enum Msg {
     Targets(Loaded<Vec<Target>>),
     Heartbeats(Loaded<Heartbeats>),
     Cluster(Cluster),
+    Command(RemoteCommand, RemoteResult),
     /// 读按键的线程因终端出错退出了：再也收不到按键，只能结束。
     InputClosed,
 }
@@ -1172,6 +1372,8 @@ async fn cluster_loop(settings: Settings, tx: mpsc::UnboundedSender<Msg>) {
 pub async fn run() -> anyhow::Result<Action> {
     let settings = Settings::resolve(HostEnv::load(Path::new(host::ENV_FILE)));
     let mut app = App::new(settings.clone());
+    // kubelet 给每个容器注入这个变量，宿主机的 shell 里没有。
+    app.in_pod = std::env::var_os("KUBERNETES_SERVICE_HOST").is_some();
     if settings.targets_file.is_none() {
         // 等集群连上后才能从 ConfigMap 读到。
         app.targets = Loaded::Pending;
@@ -1190,6 +1392,7 @@ pub async fn run() -> anyhow::Result<Action> {
     let stop = Arc::new(AtomicBool::new(false));
     let input = std::thread::spawn({
         let stop = stop.clone();
+        let tx = tx.clone();
         move || {
             while !stop.load(Ordering::Relaxed) {
                 match event::poll(Duration::from_millis(50)) {
@@ -1223,6 +1426,13 @@ pub async fn run() -> anyhow::Result<Action> {
         if let Some(action) = app.action {
             break Ok(action);
         }
+        if let Some(command) = app.pending.take() {
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                let result = command.run().await;
+                let _ = tx.send(Msg::Command(command, result));
+            });
+        }
         tokio::select! {
             msg = rx.recv() => match msg {
                 Some(Msg::Input(Event::Key(key))) => app.on_key(key),
@@ -1231,6 +1441,7 @@ pub async fn run() -> anyhow::Result<Action> {
                 Some(Msg::Targets(t)) => app.targets = t,
                 Some(Msg::Heartbeats(h)) => app.heartbeats = h,
                 Some(Msg::Cluster(c)) => app.cluster = c,
+                Some(Msg::Command(command, result)) => app.finish_command(&command, result),
                 Some(Msg::InputClosed) | None => break Ok(Action::Quit),
             },
             _ = frames.tick() => app.tick = app.tick.wrapping_add(1),

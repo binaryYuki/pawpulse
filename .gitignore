@@ -4,3 +4,4 @@
 /targets.yaml
 /heartbeats.yaml
 *.secret.yaml
+.idea/

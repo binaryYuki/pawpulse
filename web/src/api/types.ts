@@ -1,7 +1,7 @@
 // API 契约类型。服务引用一律是 "命名空间/名称" 字符串。
 
 export type UnitState = 'active' | 'inactive' | 'failed' | 'not_installed' | 'unsupported';
-export type Sink = 'betterstack' | 'pulsetic';
+export type Sink = 'betterstack' | 'pulsetic' | 'gatus';
 export type ClusterStateName = 'connecting' | 'synced' | 'failed';
 /** 服务缩到 0（全集群没有后端 Pod）时上报正常（up）还是异常（down）。 */
 export type ScaledToZero = 'up' | 'down';
@@ -72,6 +72,7 @@ export interface Heartbeats {
     sinks: Array<{ sink: Sink; required: boolean; configured: boolean; masked: string | null }>;
   }>;
   metrics: { configured: boolean; host: string | null };
+  gatus: { configured: boolean };
 }
 
 export interface SetHeartbeatBody {

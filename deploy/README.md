@@ -76,7 +76,7 @@ DaemonSet 依赖 Secret `pawpulse-heartbeats`；Secret 不存在时 Pod 会一�
 ## 设计要点
 
 - RBAC 最小权限：ClusterRole 只有 `services`、`pods`、`endpointslices` 的 list/watch
-  （`nodes/stats` get 等 kubelet 采集落地时再加）；Role 只能读 `pawpulse-targets` 这一个 ConfigMap。没有 `*`、`secrets`、`nodes/proxy`。
+  （`nodes/stats` get 等 kubelet 采集落地时再加）；Role 只能读 `pawpulse-targets` 这一个 ConfigMap，以及本命名空间的 DaemonSet 和 Pod 日志（给首页的 `s` / `l` 用）。没有 `*`、`secrets`、`nodes/proxy`。
 - DaemonSet 无 `ports`、无 `hostNetwork`、无 `privileged`；根文件系统只读，丢弃全部 capabilities，
   UID 65532。
 - 不挂载 `/proc`：容器内的 `/proc/loadavg`、`/proc/pressure`、`/proc/meminfo` 反映宿主机值，

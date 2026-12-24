@@ -43,7 +43,7 @@ function mask(url: string): string {
   }
 }
 
-const SINKS: Sink[] = ['betterstack', 'pulsetic'];
+const SINKS: Sink[] = ['betterstack', 'pulsetic', 'gatus'];
 
 /** 假升级：点了"升级版本" 8 秒后版本号变成 0.4.1。 */
 let upgradeStartedAt: number | null = null;
@@ -275,7 +275,7 @@ function heartbeats(): Heartbeats {
     });
     return { service, in_targets: inTargets, sinks };
   });
-  return { error: null, items, metrics: { configured: true, host: 'metrics.example.com' } };
+  return { error: null, items, metrics: { configured: true, host: 'metrics.example.com' }, gatus: { configured: false } };
 }
 
 function listServices(): Services {

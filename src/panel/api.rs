@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::state::availability_from;
 
-const ALL_SINKS: [SinkKind; 2] = [SinkKind::Betterstack, SinkKind::Pulsetic];
+const ALL_SINKS: [SinkKind; 3] = [SinkKind::Betterstack, SinkKind::Pulsetic, SinkKind::Gatus];
 const MAX_URL_LEN: usize = 2048;
 const MAX_LOG_LINES: u32 = 1000;
 
@@ -460,8 +460,8 @@ pub fn plan_targets(
 ) -> Result<(String, usize), String> {
     if sinks.is_empty() {
         return Err(t!(
-            "select at least one sink (betterstack / pulsetic)",
-            "至少选择一个上报目标（betterstack / pulsetic）"
+            "select at least one sink (betterstack / pulsetic / gatus)",
+            "至少选择一个上报目标（betterstack / pulsetic / gatus）"
         )
         .into());
     }
@@ -598,11 +598,18 @@ pub struct MetricsView {
     host: Option<String>,
 }
 
+/// `gatus.token` 只在文件里改，面板只告诉有没有。
+#[derive(Serialize)]
+pub struct GatusView {
+    configured: bool,
+}
+
 #[derive(Serialize)]
 pub struct HeartbeatsView {
     error: Option<String>,
     items: Vec<HeartbeatItem>,
     metrics: MetricsView,
+    gatus: GatusView,
 }
 
 pub async fn heartbeats(State(state): State<Arc<AppState>>) -> Json<HeartbeatsView> {
@@ -646,6 +653,9 @@ pub async fn heartbeats(State(state): State<Arc<AppState>>) -> Json<HeartbeatsVi
         metrics: MetricsView {
             configured: hb.metrics.is_some(),
             host: hb.metrics.as_ref().map(|m| m.host.clone()),
+        },
+        gatus: GatusView {
+            configured: hb.gatus.is_some(),
         },
         error: loaded.err(),
         items,

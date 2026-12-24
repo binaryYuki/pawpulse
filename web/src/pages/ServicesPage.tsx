@@ -163,6 +163,7 @@ export function ServicesPage() {
               <legend className="float-left mr-4 text-[13px] leading-6 text-fg-2">{t('Default sinks for new entries', '新条目的默认 sink')}</legend>
               <label className="inline-flex cursor-pointer items-center gap-2"><Checkbox checked={sinks.has('betterstack')} onCheckedChange={() => toggleSink('betterstack')} /> Better Stack</label>
               <label className="inline-flex cursor-pointer items-center gap-2"><Checkbox checked={sinks.has('pulsetic')} onCheckedChange={() => toggleSink('pulsetic')} /> Pulsetic</label>
+              <label className="inline-flex cursor-pointer items-center gap-2"><Checkbox checked={sinks.has('gatus')} onCheckedChange={() => toggleSink('gatus')} /> Gatus</label>
             </fieldset>
             <div className="ml-auto flex items-center gap-3.5">
               <span className={dirty ? 'text-warn' : 'text-fg-2'} aria-live="polite">

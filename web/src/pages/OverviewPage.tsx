@@ -16,7 +16,7 @@ import { RowTh, Table, Td, Th, Tr } from '../components/ui/table';
 import { Tooltip } from '../components/ui/tooltip';
 import type { Overview, ScaledToZero, Sink } from '../api/types';
 
-const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic' };
+const SINK_LABEL: Record<Sink, string> = { betterstack: 'Better Stack', pulsetic: 'Pulsetic', gatus: 'Gatus' };
 
 export function OverviewPage() {
   const q = useOverview();

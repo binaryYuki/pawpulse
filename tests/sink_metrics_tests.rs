@@ -213,7 +213,7 @@ async fn build_sinks_assembles_expected_sinks() {
     let (sinks, metrics) = build_sinks(reqwest::Client::new(), rx);
     drop(tx);
     let names: Vec<_> = sinks.iter().map(|s| s.name()).collect();
-    assert_eq!(names, ["betterstack", "pulsetic"]);
+    assert_eq!(names, ["betterstack", "pulsetic", "gatus"]);
     assert_eq!(metrics.dropped(), 0);
 }
 

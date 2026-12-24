@@ -244,6 +244,14 @@ fn heartbeats_template() -> String {
         "#    pulsetic: <Pulsetic heartbeat URL>",
         "#    pulsetic: <Pulsetic 心跳 URL>"
     );
+    let c_gt = t!(
+        "#    gatus: https://<gatus>/api/v1/endpoints/<key>/external",
+        "#    gatus: https://<gatus>/api/v1/endpoints/<key>/external"
+    );
+    let c_gatus = t!(
+        "# For the gatus sink: the token of the external endpoints in Gatus",
+        "# gatus sink 用：Gatus 里 external endpoint 的 token"
+    );
     let c_metrics = t!(
         "# Optional: push metrics to Better Stack (a Telemetry source on the Prometheus platform)",
         "# 可选：把指标推到 Better Stack（Prometheus 平台的 Telemetry source）"
@@ -254,6 +262,11 @@ heartbeats: {{}}\n\
 {c_key}\n\
 {c_bs}\n\
 {c_pt}\n\
+{c_gt}\n\
+\n\
+{c_gatus}\n\
+#gatus:\n\
+#  token: <token>\n\
 \n\
 {c_metrics}\n\
 #metrics:\n\
